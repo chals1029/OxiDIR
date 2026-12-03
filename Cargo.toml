@@ -1,0 +1,56 @@
+[package]
+name = "OxiDIR"
+version = "0.1.0-beta"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Never-freeze Windows file explorer built with Rust + Zed GPUI"
+repository = "https://github.com/chals1029/OxiDIR"
+
+[lib]
+name = "oxidir"
+path = "src/lib.rs"
+
+[[bin]]
+name = "OxiDIR"
+path = "src/main.rs"
+
+[dependencies]
+gpui = "0.2.2"
+anyhow = "1"
+bitflags = "2"
+compact_str = "0.8"
+flume = "0.11"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+unicode-segmentation = "1.12"
+zip = { version = "2.6", default-features = false, features = ["deflate"] }
+windows-core = "0.61"
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

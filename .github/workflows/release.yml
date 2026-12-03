@@ -1,0 +1,86 @@
+name: Build & Publish Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build Windows x64 Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable MSVC toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Verify release tag matches Cargo version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: |
+          $metadata = cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = ($metadata.packages | Where-Object { $_.name -ceq 'OxiDIR' }).version
+          if (!$version -or $env:GITHUB_REF_NAME.Substring(1) -cne $version) {
+            throw "Release tag '$env:GITHUB_REF_NAME' must match Cargo.toml version '$version' with a leading v."
+          }
+
+      - name: Run unit tests
+        run: cargo test --workspace --locked
+
+      - name: Build release binary
+        shell: pwsh
+        run: |
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+          $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $env:USERPROFILE '.rustup' }
+          # CARGO_ENCODED_RUSTFLAGS is 0x1F-separated, so runner paths containing spaces stay intact.
+          $env:CARGO_ENCODED_RUSTFLAGS = @(
+            "--remap-path-prefix=$env:GITHUB_WORKSPACE=.",
+            "--remap-path-prefix=$cargoHome=~/.cargo",
+            "--remap-path-prefix=$rustupHome=~/.rustup"
+          ) -join [char]0x1F
+          cargo build --release --locked --target x86_64-pc-windows-msvc --bin OxiDIR
+
+      - name: Check binary for leaked build paths
+        shell: pwsh
+        run: |
+          $exe = 'target/x86_64-pc-windows-msvc/release/OxiDIR.exe'
+          $text = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($exe))
+          foreach ($leak in @($env:GITHUB_WORKSPACE, $env:USERPROFILE, 'runneradmin')) {
+            if ($leak -and $text.Contains($leak)) { throw "OxiDIR.exe contains build path: $leak" }
+          }
+
+      - name: Stage release assets and SHA-256 checksum
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path ./release-output | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/OxiDIR.exe ./release-output/OxiDIR.exe -Force
+          $hash = (Get-FileHash ./release-output/OxiDIR.exe -Algorithm SHA256).Hash
+          "$hash  OxiDIR.exe" | Set-Content -Path ./release-output/SHA256SUMS.txt -Encoding ascii
+          Get-Content ./release-output/SHA256SUMS.txt
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: oxidir-windows-x64
+          path: |
+            ./release-output/OxiDIR.exe
+            ./release-output/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            ./release-output/OxiDIR.exe
+            ./release-output/SHA256SUMS.txt
