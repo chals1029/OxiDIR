@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { motion, useInView, useReducedMotion } from 'motion/react';
 import { Cpu, RotateCcw } from 'lucide-react';
 import {
@@ -8,10 +8,9 @@ import {
 } from '../data/oxidirData';
 import { EASE_OUT_STRONG, REDUCED_INSTANT } from '../lib/motionTokens';
 
-const BAR_TRANSITION = {
-  duration: 0.42,
-  ease: EASE_OUT_STRONG,
-} as const;
+const KPI_DELAYS = [0, 0.055, 0.1, 0.135] as const;
+const BAR_DELAYS = [0, 0.07, 0.12] as const;
+const DIFF_DELAYS = [0, 0.05, 0.09, 0.12] as const;
 
 const KPI_CELL_BORDERS = [
   'border-b border-white/[0.08] sm:border-r lg:border-b-0',
@@ -20,13 +19,97 @@ const KPI_CELL_BORDERS = [
   '',
 ] as const;
 
+interface KpiTarget {
+  target: number;
+  decimals: number;
+  suffix: string;
+}
+
+const KPI_TARGETS: Record<string, KpiTarget> = {
+  'ntfs-scan': { target: 116.88, decimals: 2, suffix: ' ms' },
+  'warm-switch': { target: 0, decimals: 0, suffix: ' ms' },
+  'idle-ram': { target: 36.29, decimals: 2, suffix: ' MiB' },
+  'portable-exe': { target: 8.71, decimals: 2, suffix: ' MiB' },
+};
+
+function AnimatedKpiValue({
+  id,
+  fallback,
+  activeRun,
+  replayCount,
+  reduceMotion,
+}: {
+  id: string;
+  fallback: string;
+  activeRun: boolean;
+  replayCount: number;
+  reduceMotion: boolean;
+}) {
+  const spec = KPI_TARGETS[id];
+  const [display, setDisplay] = useState<string>(() =>
+    reduceMotion || !spec
+      ? fallback
+      : spec.target === 0
+        ? fallback
+        : `${(0).toFixed(spec.decimals)}${spec.suffix}`,
+  );
+
+  useEffect(() => {
+    if (!spec || reduceMotion || !activeRun) {
+      setDisplay(fallback);
+      return;
+    }
+
+    if (spec.target === 0) {
+      setDisplay(fallback);
+      return;
+    }
+
+    let rafId = 0;
+    const start = performance.now();
+    const duration = 650;
+
+    const tick = (now: number) => {
+      const progress = Math.min((now - start) / duration, 1);
+      const eased = 1 - Math.pow(1 - progress, 3);
+      const current = spec.target * eased;
+      setDisplay(`${current.toFixed(spec.decimals)}${spec.suffix}`);
+
+      if (progress < 1) {
+        rafId = requestAnimationFrame(tick);
+      } else {
+        setDisplay(fallback);
+      }
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [activeRun, fallback, id, reduceMotion, replayCount, spec]);
+
+  if (spec?.target === 0 && !reduceMotion && activeRun) {
+    return (
+      <motion.span
+        key={`zero-${replayCount}`}
+        initial={{ opacity: 0.75, scale: 0.94 }}
+        animate={{ opacity: 1, scale: 1 }}
+        transition={{ duration: 0.36, ease: EASE_OUT_STRONG }}
+        className="inline-block origin-left"
+      >
+        {display}
+      </motion.span>
+    );
+  }
+
+  return <span>{display}</span>;
+}
+
 export function SpeedCompare() {
   const [replayCount, setReplayCount] = useState(0);
   const sectionRef = useRef<HTMLElement | null>(null);
   const isInView = useInView(sectionRef, { once: true, amount: 0.15 });
-  const reduceMotion = useReducedMotion();
+  const reduceMotion = Boolean(useReducedMotion());
 
-  const activeRun = Boolean(reduceMotion) || isInView || replayCount > 0;
+  const activeRun = reduceMotion || isInView || replayCount > 0;
 
   return (
     <section
@@ -48,8 +131,25 @@ export function SpeedCompare() {
         {/* Top — 4-KPI Hairline Strip */}
         <div className="grid grid-cols-1 border-y border-white/[0.08] sm:grid-cols-2 lg:grid-cols-4">
           {SPEED_KPIS.map((kpi, idx) => (
-            <div
+            <motion.div
               key={kpi.id}
+              initial={reduceMotion ? { opacity: 0 } : { opacity: 0, y: 12 }}
+              animate={
+                activeRun
+                  ? { opacity: 1, y: 0 }
+                  : reduceMotion
+                    ? { opacity: 0 }
+                    : { opacity: 0, y: 12 }
+              }
+              transition={
+                reduceMotion
+                  ? REDUCED_INSTANT
+                  : {
+                      duration: 0.42,
+                      delay: KPI_DELAYS[idx] ?? 0,
+                      ease: EASE_OUT_STRONG,
+                    }
+              }
               className={`py-7 sm:px-6 lg:first:pl-0 lg:last:pr-0 ${KPI_CELL_BORDERS[idx]}`}
             >
               <div
@@ -57,19 +157,25 @@ export function SpeedCompare() {
                   kpi.highlightEmerald ? 'text-[#34D399]' : 'text-[#F4F6FB]'
                 }`}
               >
-                {kpi.value}
+                <AnimatedKpiValue
+                  id={kpi.id}
+                  fallback={kpi.value}
+                  activeRun={activeRun}
+                  replayCount={replayCount}
+                  reduceMotion={reduceMotion}
+                />
               </div>
               <div className="mt-2 text-sm font-medium text-[#F4F6FB]">
                 {kpi.label}
               </div>
               <div className="mt-0.5 text-xs text-[#9EA6B5]">{kpi.sublabel}</div>
-            </div>
+            </motion.div>
           ))}
         </div>
 
         {/* Bottom — 2-Column Honest Comparison */}
         <div className="mt-10 grid grid-cols-1 items-stretch gap-6 lg:grid-cols-[1fr_1.35fr]">
-          {/* Left Card — Proportional Idle Private Memory (0–350 MB Shared Axis) */}
+          {/* Left Card — Proportional Idle Private Memory (0–350 MiB Shared Axis) */}
           <div className="flex flex-col justify-between rounded-2xl border border-white/[0.08] bg-[#0D0F13] p-5 sm:p-6">
             <div>
               <div className="flex items-start justify-between gap-3">
@@ -85,7 +191,7 @@ export function SpeedCompare() {
                 <button
                   type="button"
                   onClick={() => setReplayCount((c) => c + 1)}
-                  aria-label="Replay idle memory bars"
+                  aria-label="Replay idle memory bars and metrics"
                   title="Replay comparison"
                   className="inline-flex min-h-[34px] shrink-0 items-center gap-1.5 rounded-full border border-white/10 bg-[#08090B]/60 px-3 text-xs font-medium text-[#9EA6B5] transition-colors duration-150 hover:border-white/25 hover:text-[#F4F6FB] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-white/35 motion-safe:active:scale-[0.97]"
                 >
@@ -95,7 +201,7 @@ export function SpeedCompare() {
               </div>
 
               <div className="mt-6 space-y-5">
-                {MEMORY_AXIS_ROWS.map((row) => (
+                {MEMORY_AXIS_ROWS.map((row, idx) => (
                   <div key={row.id}>
                     <div className="mb-2 flex items-center justify-between gap-2 text-xs">
                       <div className="flex items-center gap-2">
@@ -127,7 +233,7 @@ export function SpeedCompare() {
                       </span>
                     </div>
 
-                    {/* Shared 0–350 MB axis track */}
+                    {/* Shared 0–350 MiB axis track */}
                     <div className="relative h-2.5 w-full overflow-hidden rounded-full bg-white/[0.05]">
                       {!row.isMeasured && (
                         <div
@@ -150,7 +256,15 @@ export function SpeedCompare() {
                           }}
                           initial={reduceMotion ? false : { scaleX: 0 }}
                           animate={{ scaleX: activeRun ? 1 : 0 }}
-                          transition={reduceMotion ? REDUCED_INSTANT : BAR_TRANSITION}
+                          transition={
+                            reduceMotion
+                              ? REDUCED_INSTANT
+                              : {
+                                  duration: 0.48,
+                                  delay: BAR_DELAYS[idx] ?? 0,
+                                  ease: EASE_OUT_STRONG,
+                                }
+                          }
                           className="h-full w-full rounded-full"
                         />
                       </div>
@@ -181,9 +295,26 @@ export function SpeedCompare() {
               </div>
 
               <div className="divide-y divide-white/[0.06]">
-                {ARCHITECTURE_DIFF_ROWS.map((row) => (
-                  <div
+                {ARCHITECTURE_DIFF_ROWS.map((row, idx) => (
+                  <motion.div
                     key={row.area}
+                    initial={reduceMotion ? { opacity: 0 } : { opacity: 0, y: 8 }}
+                    animate={
+                      activeRun
+                        ? { opacity: 1, y: 0 }
+                        : reduceMotion
+                          ? { opacity: 0 }
+                          : { opacity: 0, y: 8 }
+                    }
+                    transition={
+                      reduceMotion
+                        ? REDUCED_INSTANT
+                        : {
+                            duration: 0.34,
+                            delay: DIFF_DELAYS[idx] ?? 0,
+                            ease: EASE_OUT_STRONG,
+                          }
+                    }
                     className="grid grid-cols-1 gap-2 px-4 py-3.5 text-xs md:grid-cols-[0.82fr_1.35fr_1fr_1fr] md:items-stretch md:gap-0 md:p-0"
                   >
                     <div className="flex items-center font-semibold text-[#F4F6FB] md:px-4 md:py-4">
@@ -216,7 +347,7 @@ export function SpeedCompare() {
                         {row.electron}
                       </span>
                     </div>
-                  </div>
+                  </motion.div>
                 ))}
               </div>
             </div>

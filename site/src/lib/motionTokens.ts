@@ -19,6 +19,17 @@ export const SPRING_EMBLEM = {
   damping: 22,
 };
 
+export const SPRING_SNAP = {
+  type: 'spring' as const,
+  stiffness: 460,
+  damping: 34,
+};
+
+export const SPRING_SPOTLIGHT = {
+  stiffness: 180,
+  damping: 28,
+};
+
 export const COMPARE_REFERENCE_TRANSITION = {
   duration: 0.72,
   ease: EASE_OUT_STRONG,

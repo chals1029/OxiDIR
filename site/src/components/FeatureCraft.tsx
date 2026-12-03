@@ -1,4 +1,5 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
+import { motion, useInView, useReducedMotion } from 'motion/react';
 import {
   FileCode2,
   Folder,
@@ -15,28 +16,63 @@ import {
   UPDATER_ALLOWLIST,
   type OxiThemeId,
 } from '../data/oxidirData';
+import {
+  EASE_OUT_STRONG,
+  REDUCED_INSTANT,
+  SPRING_SNAP,
+} from '../lib/motionTokens';
+
+const CARD_DELAYS = [0, 0.065, 0.115, 0.155] as const;
 
 export function FeatureCraft() {
   const [themeId, setThemeId] = useState<OxiThemeId>('obsidian');
+  const sectionRef = useRef<HTMLElement | null>(null);
+  const isInView = useInView(sectionRef, { once: true, amount: 0.12 });
+  const reduceMotion = Boolean(useReducedMotion());
+
+  const showCards = reduceMotion || isInView;
   const activeTheme =
     OXIDIR_THEMES.find((t) => t.id === themeId) ?? OXIDIR_THEMES[0];
 
+  const cardMotionProps = (idx: number) => ({
+    initial: reduceMotion ? { opacity: 0 } : { opacity: 0, y: 12 },
+    animate: showCards
+      ? { opacity: 1, y: 0 }
+      : reduceMotion
+        ? { opacity: 0 }
+        : { opacity: 0, y: 12 },
+    transition: reduceMotion
+      ? REDUCED_INSTANT
+      : {
+          duration: 0.42,
+          delay: CARD_DELAYS[idx] ?? 0,
+          ease: EASE_OUT_STRONG,
+        },
+  });
+
   return (
-    <section id="craft" className="border-t border-white/[0.08] py-20 sm:py-24">
+    <section
+      ref={sectionRef}
+      id="craft"
+      className="border-t border-white/[0.08] py-20 sm:py-24"
+    >
       <div className="mx-auto max-w-5xl px-4 sm:px-6">
         <div className="mb-10 max-w-2xl">
           <h2 className="text-2xl font-bold tracking-[-0.03em] text-[#F4F6FB] sm:text-4xl">
             Crafted down to the Win32 handle.
           </h2>
           <p className="mt-2 text-sm text-[#9EA6B5]">
-            Dual-pane GPUI ergonomics, built-in power utilities, Recycle-Bin-only delete safety, and a fail-closed atomic NTFS updater.
+            Dual-pane native ergonomics, built-in power utilities, Recycle-Bin-only delete safety, and a fail-closed atomic NTFS updater.
           </p>
         </div>
 
         {/* 2x2 Open-Canvas Hairline Bento Grid */}
         <div className="grid grid-cols-1 border-y border-white/[0.08] md:grid-cols-2">
           {/* Card 1: Workspace & Live Themes */}
-          <div className="border-b border-white/[0.08] py-8 md:border-r md:pr-8">
+          <motion.div
+            {...cardMotionProps(0)}
+            className="border-b border-white/[0.08] py-8 md:border-r md:pr-8"
+          >
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-base font-semibold text-[#F4F6FB]">
                 Workspace &amp; Live Themes
@@ -47,7 +83,7 @@ export function FeatureCraft() {
               Dual-Pane Split View (<kbd className="kbd-cap">F3</kbd>), multi-tab browsing, 3×2 Quick Access + Favorites, and 4 live themes &amp; fonts.
             </p>
 
-            {/* Theme Swatch Selector */}
+            {/* Theme Swatch Selector with gliding layoutId pill */}
             <div
               role="group"
               aria-label="Preview OxiDIR themes"
@@ -61,19 +97,27 @@ export function FeatureCraft() {
                     type="button"
                     aria-pressed={active}
                     onClick={() => setThemeId(theme.id)}
-                    className={`inline-flex min-h-[36px] items-center gap-2 rounded-full px-3 text-xs font-medium transition-colors duration-150 motion-safe:active:scale-[0.97] ${
+                    className={`relative inline-flex min-h-[36px] items-center gap-2 overflow-hidden rounded-full px-3 text-xs font-medium transition-colors duration-150 motion-safe:active:scale-[0.97] ${
                       active
-                        ? 'bg-[#EAEFF6] text-[#08090B]'
+                        ? 'text-[#08090B]'
                         : 'border border-white/10 bg-[#0D0F13] text-[#9EA6B5] hover:text-[#F4F6FB]'
                     }`}
                   >
+                    {active && (
+                      <motion.span
+                        layoutId="craft-theme-pill"
+                        transition={reduceMotion ? REDUCED_INSTANT : SPRING_SNAP}
+                        aria-hidden="true"
+                        className="absolute inset-0 rounded-full bg-[#EAEFF6]"
+                      />
+                    )}
                     <span
-                      className={`h-2.5 w-2.5 rounded-full border ${
+                      className={`relative z-10 h-2.5 w-2.5 rounded-full border ${
                         active ? 'border-black/25' : 'border-white/25'
                       }`}
                       style={{ backgroundColor: theme.listBg }}
                     />
-                    <span>{theme.name}</span>
+                    <span className="relative z-10">{theme.name}</span>
                   </button>
                 );
               })}
@@ -81,7 +125,7 @@ export function FeatureCraft() {
 
             {/* Interactive Live Mini-Swatch Explorer Preview */}
             <div
-              className="mt-4 overflow-hidden rounded-xl border p-3 transition-colors duration-150"
+              className="mt-4 overflow-hidden rounded-xl border p-3 transition-colors duration-[180ms] ease-[cubic-bezier(0.23,1,0.32,1)]"
               style={{
                 backgroundColor: activeTheme.rootBg,
                 borderColor: activeTheme.border,
@@ -90,12 +134,12 @@ export function FeatureCraft() {
             >
               {/* Mini Titlebar */}
               <div
-                className="flex items-center justify-between border-b pb-2 text-[11px]"
+                className="flex items-center justify-between border-b pb-2 text-[11px] transition-colors duration-[180ms] ease-[cubic-bezier(0.23,1,0.32,1)]"
                 style={{ borderColor: activeTheme.border }}
               >
                 <div className="flex items-center gap-2">
                   <span
-                    className="rounded-md px-2 py-0.5 font-medium"
+                    className="rounded-md px-2 py-0.5 font-medium transition-colors duration-[180ms] ease-[cubic-bezier(0.23,1,0.32,1)]"
                     style={{
                       backgroundColor: activeTheme.selectedBg,
                       color: activeTheme.textPrimary,
@@ -108,7 +152,7 @@ export function FeatureCraft() {
                   </span>
                 </div>
                 <span
-                  className="font-mono-tabular rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                  className="font-mono-tabular rounded px-1.5 py-0.5 text-[10px] font-semibold transition-colors duration-[180ms] ease-[cubic-bezier(0.23,1,0.32,1)]"
                   style={{
                     backgroundColor: activeTheme.ctaBg,
                     color: activeTheme.ctaText,
@@ -121,21 +165,21 @@ export function FeatureCraft() {
               {/* Mini Dual-Pane Body */}
               <div className="mt-2.5 grid grid-cols-[110px_1fr] gap-2.5">
                 <div
-                  className="rounded-lg border p-2 text-[10px]"
+                  className="rounded-lg border p-2 text-[10px] transition-colors duration-[180ms] ease-[cubic-bezier(0.23,1,0.32,1)]"
                   style={{
                     backgroundColor: activeTheme.panelBg,
                     borderColor: activeTheme.border,
                   }}
                 >
                   <span
-                    className="block font-semibold uppercase tracking-wider text-[9px]"
+                    className="block text-[9px] font-semibold uppercase tracking-wider"
                     style={{ color: activeTheme.textMuted }}
                   >
                     Quick Access
                   </span>
                   <div className="mt-1.5 space-y-1">
                     <div
-                      className="rounded px-1.5 py-0.5 font-medium"
+                      className="rounded px-1.5 py-0.5 font-medium transition-colors duration-[180ms] ease-[cubic-bezier(0.23,1,0.32,1)]"
                       style={{ backgroundColor: activeTheme.selectedBg }}
                     >
                       Projects
@@ -150,14 +194,14 @@ export function FeatureCraft() {
                 </div>
 
                 <div
-                  className="rounded-lg border p-2 text-[11px]"
+                  className="rounded-lg border p-2 text-[11px] transition-colors duration-[180ms] ease-[cubic-bezier(0.23,1,0.32,1)]"
                   style={{
                     backgroundColor: activeTheme.listBg,
                     borderColor: activeTheme.border,
                   }}
                 >
                   <div
-                    className="flex items-center justify-between rounded px-2 py-1 font-medium"
+                    className="flex items-center justify-between rounded px-2 py-1 font-medium transition-colors duration-[180ms] ease-[cubic-bezier(0.23,1,0.32,1)]"
                     style={{ backgroundColor: activeTheme.selectedBg }}
                   >
                     <span className="flex items-center gap-1.5">
@@ -182,33 +226,36 @@ export function FeatureCraft() {
 
               {/* Token Bar */}
               <div
-                className="mt-2.5 flex items-center justify-between border-t pt-2 text-[10px]"
+                className="mt-2.5 flex items-center justify-between border-t pt-2 text-[10px] transition-colors duration-[180ms] ease-[cubic-bezier(0.23,1,0.32,1)]"
                 style={{ borderColor: activeTheme.border, color: activeTheme.textMuted }}
               >
                 <span className="font-mono-tabular">{activeTheme.tokensLabel}</span>
                 <div className="flex items-center gap-1.5">
                   <span
-                    className="h-2.5 w-2.5 rounded-full border border-white/20"
+                    className="h-2.5 w-2.5 rounded-full border border-white/20 transition-colors duration-[180ms] ease-[cubic-bezier(0.23,1,0.32,1)]"
                     style={{ backgroundColor: activeTheme.listBg }}
                     title="List Background"
                   />
                   <span
-                    className="h-2.5 w-2.5 rounded-full border border-white/20"
+                    className="h-2.5 w-2.5 rounded-full border border-white/20 transition-colors duration-[180ms] ease-[cubic-bezier(0.23,1,0.32,1)]"
                     style={{ backgroundColor: activeTheme.elevatedBg }}
                     title="Surface Elevated"
                   />
                   <span
-                    className="h-2.5 w-2.5 rounded-full border border-white/20"
+                    className="h-2.5 w-2.5 rounded-full border border-white/20 transition-colors duration-[180ms] ease-[cubic-bezier(0.23,1,0.32,1)]"
                     style={{ backgroundColor: activeTheme.accent }}
                     title="Accent"
                   />
                 </div>
               </div>
             </div>
-          </div>
+          </motion.div>
 
           {/* Card 2: Built-In Power Tools & Shortcuts */}
-          <div className="border-b border-white/[0.08] py-8 md:pl-8">
+          <motion.div
+            {...cardMotionProps(1)}
+            className="border-b border-white/[0.08] py-8 md:pl-8"
+          >
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-base font-semibold text-[#F4F6FB]">
                 Built-In Power Tools &amp; Shortcuts
@@ -258,10 +305,13 @@ export function FeatureCraft() {
                 <kbd className="kbd-cap">Delete</kbd> Recycle Bin
               </span>
             </div>
-          </div>
+          </motion.div>
 
           {/* Card 3: Recycle-Bin-Only Safety */}
-          <div className="border-b border-white/[0.08] py-8 md:border-b-0 md:border-r md:pr-8">
+          <motion.div
+            {...cardMotionProps(2)}
+            className="border-b border-white/[0.08] py-8 md:border-b-0 md:border-r md:pr-8"
+          >
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-base font-semibold text-[#F4F6FB]">
                 Recycle-Bin-Only Safety
@@ -298,10 +348,13 @@ export function FeatureCraft() {
                 <kbd className="kbd-cap">Shift+F10</kbd>) shell context menu behave as in Windows File Explorer.
               </div>
             </div>
-          </div>
+          </motion.div>
 
           {/* Card 4: Fail-Closed Atomic NTFS Updater & Privacy */}
-          <div className="py-8 md:pl-8">
+          <motion.div
+            {...cardMotionProps(3)}
+            className="py-8 md:pl-8"
+          >
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-base font-semibold text-[#F4F6FB]">
                 Fail-Closed Atomic NTFS Updater
@@ -349,7 +402,7 @@ export function FeatureCraft() {
                 </div>
               </div>
             </div>
-          </div>
+          </motion.div>
         </div>
       </div>
     </section>

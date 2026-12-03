@@ -1,21 +1,78 @@
-import { motion, useReducedMotion } from 'motion/react';
+import { useEffect, useRef, useState, type PointerEvent } from 'react';
+import {
+  motion,
+  useMotionTemplate,
+  useMotionValue,
+  useReducedMotion,
+  useSpring,
+} from 'motion/react';
 import { Download, Github } from 'lucide-react';
 import { OXIDIR_META } from '../data/oxidirData';
-import { EASE_OUT_STRONG, SPRING_EMBLEM } from '../lib/motionTokens';
+import {
+  EASE_OUT_STRONG,
+  REDUCED_INSTANT,
+  SPRING_EMBLEM,
+  SPRING_SPOTLIGHT,
+} from '../lib/motionTokens';
 
 export function HeroStage() {
   const prefersReduced = useReducedMotion() ?? false;
+  const sectionRef = useRef<HTMLElement | null>(null);
+  const [finePointer, setFinePointer] = useState(false);
+  const [spotVisible, setSpotVisible] = useState(false);
+
+  const rawX = useMotionValue(0);
+  const rawY = useMotionValue(0);
+  const spotX = useSpring(rawX, SPRING_SPOTLIGHT);
+  const spotY = useSpring(rawY, SPRING_SPOTLIGHT);
+  const spotTransform = useMotionTemplate`translate3d(${spotX}px, ${spotY}px, 0)`;
+
+  useEffect(() => {
+    const mq = window.matchMedia('(hover: hover) and (pointer: fine)');
+    const sync = () => setFinePointer(mq.matches);
+    sync();
+    mq.addEventListener('change', sync);
+    return () => mq.removeEventListener('change', sync);
+  }, []);
+
+  const enableSpotlight = finePointer && !prefersReduced;
+
+  const handlePointerMove = (e: PointerEvent<HTMLElement>) => {
+    if (!enableSpotlight || e.pointerType !== 'mouse') return;
+    const rect = sectionRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    rawX.set(e.clientX - rect.left);
+    rawY.set(e.clientY - rect.top);
+    if (!spotVisible) setSpotVisible(true);
+  };
 
   return (
     <section
+      ref={sectionRef}
       id="top"
-      className="relative mx-auto max-w-6xl px-4 pb-24 pt-32 sm:px-6 sm:pb-28 sm:pt-36"
+      onPointerMove={handlePointerMove}
+      onPointerLeave={() => setSpotVisible(false)}
+      className="relative mx-auto max-w-6xl overflow-hidden px-4 pb-24 pt-32 sm:px-6 sm:pb-28 sm:pt-36"
     >
-      <div className="mx-auto max-w-3xl text-center">
+      {enableSpotlight && (
         <motion.div
-          initial={prefersReduced ? { opacity: 0 } : { opacity: 0, y: 10 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.36, ease: EASE_OUT_STRONG }}
+          aria-hidden="true"
+          style={{
+            transform: spotTransform,
+            background:
+              'radial-gradient(circle, rgba(124,228,255,0.09) 0%, rgba(88,184,255,0.04) 36%, transparent 70%)',
+          }}
+          className={`pointer-events-none absolute -left-[260px] -top-[260px] h-[520px] w-[520px] rounded-full transition-opacity duration-300 ${
+            spotVisible ? 'opacity-100' : 'opacity-0'
+          }`}
+        />
+      )}
+
+      <div className="relative z-10 mx-auto max-w-3xl text-center">
+        <motion.div
+          initial={prefersReduced ? { opacity: 0 } : { opacity: 0, scale: 0.92, y: 10 }}
+          animate={{ opacity: 1, scale: 1, y: 0 }}
+          transition={prefersReduced ? REDUCED_INSTANT : SPRING_EMBLEM}
           className="mb-6 flex justify-center"
         >
           <motion.img
@@ -30,13 +87,25 @@ export function HeroStage() {
         </motion.div>
 
         <motion.h1
-          initial={prefersReduced ? { opacity: 0 } : { opacity: 0, y: 12 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{
-            duration: 0.4,
-            delay: prefersReduced ? 0 : 0.04,
-            ease: EASE_OUT_STRONG,
-          }}
+          initial={
+            prefersReduced
+              ? { opacity: 0 }
+              : { opacity: 0, y: 18, clipPath: 'inset(0 0 100% 0)' }
+          }
+          animate={
+            prefersReduced
+              ? { opacity: 1 }
+              : { opacity: 1, y: 0, clipPath: 'inset(0 0 0% 0)' }
+          }
+          transition={
+            prefersReduced
+              ? REDUCED_INSTANT
+              : {
+                  duration: 0.52,
+                  delay: 0.06,
+                  ease: EASE_OUT_STRONG,
+                }
+          }
           className="text-balance font-bold leading-[0.98] tracking-[-0.035em] text-[#F4F6FB]"
           style={{ fontSize: 'clamp(2.55rem, 6vw, 4.95rem)' }}
         >
@@ -44,37 +113,46 @@ export function HeroStage() {
         </motion.h1>
 
         <motion.p
-          initial={prefersReduced ? { opacity: 0 } : { opacity: 0, y: 8 }}
+          initial={prefersReduced ? { opacity: 0 } : { opacity: 0, y: 10 }}
           animate={{ opacity: 1, y: 0 }}
-          transition={{
-            duration: 0.38,
-            delay: prefersReduced ? 0 : 0.08,
-            ease: EASE_OUT_STRONG,
-          }}
+          transition={
+            prefersReduced
+              ? REDUCED_INSTANT
+              : {
+                  duration: 0.42,
+                  delay: 0.13,
+                  ease: EASE_OUT_STRONG,
+                }
+          }
           className="mx-auto mt-5 max-w-xl text-[15px] leading-relaxed text-[#9EA6B5] sm:text-[16px]"
         >
-          Pure Rust on Zed GPUI 0.2.2 and direct Win32 APIs. Single {OXIDIR_META.exeSizeLabel}{' '}
-          executable with no Electron, WebView2, or .NET.
+          Pure Rust, GPU-accelerated Windows UI, and direct Win32 APIs. Single{' '}
+          {OXIDIR_META.exeSizeLabel} executable with no Electron, WebView2, or .NET.
         </motion.p>
 
         <motion.div
           initial={prefersReduced ? { opacity: 0 } : { opacity: 0, y: 8 }}
           animate={{ opacity: 1, y: 0 }}
-          transition={{
-            duration: 0.38,
-            delay: prefersReduced ? 0 : 0.12,
-            ease: EASE_OUT_STRONG,
-          }}
+          transition={
+            prefersReduced
+              ? REDUCED_INSTANT
+              : {
+                  duration: 0.4,
+                  delay: 0.18,
+                  ease: EASE_OUT_STRONG,
+                }
+          }
           className="mt-8 flex flex-col items-center gap-3.5"
         >
           <div className="flex flex-wrap items-center justify-center gap-2.5">
             <a
               href={OXIDIR_META.downloadHref}
               download={OXIDIR_META.downloadFilename}
-              className="inline-flex min-h-[44px] items-center gap-2 rounded-full bg-[#EAEFF6] px-5 py-2.5 text-sm font-semibold text-[#08090B] shadow-[0_10px_30px_rgba(234,239,246,0.14)] transition-[background-color] duration-150 ease-[cubic-bezier(0.23,1,0.32,1)] hover:bg-white motion-safe:transition-[background-color,transform] motion-safe:active:scale-[0.97]"
+              className="cta-platinum inline-flex min-h-[44px] items-center gap-2 rounded-full bg-[#EAEFF6] px-5 py-2.5 text-sm font-semibold text-[#08090B] shadow-[0_10px_30px_rgba(234,239,246,0.14)] hover:bg-white"
             >
-              <Download className="h-4 w-4 stroke-[2.3]" />
-              <span>Download for Windows</span>
+              <span aria-hidden="true" className="cta-sheen" />
+              <Download className="relative z-10 h-4 w-4 stroke-[2.3]" />
+              <span className="relative z-10">Download for Windows</span>
             </a>
 
             <a
@@ -88,10 +166,23 @@ export function HeroStage() {
             </a>
           </div>
 
-          <span className="font-mono-tabular text-[11px] text-[#7C8596]">
+          <motion.span
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            transition={
+              prefersReduced
+                ? REDUCED_INSTANT
+                : {
+                    duration: 0.36,
+                    delay: 0.21,
+                    ease: EASE_OUT_STRONG,
+                  }
+            }
+            className="font-mono-tabular text-[11px] text-[#7C8596]"
+          >
             Windows 10/11 x64 · {OXIDIR_META.version} · {OXIDIR_META.exeSizeLabel} ·{' '}
             {OXIDIR_META.license}
-          </span>
+          </motion.span>
         </motion.div>
       </div>
     </section>

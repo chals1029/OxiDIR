@@ -108,7 +108,7 @@ export interface ArchitectureDiffRow {
 export const ARCHITECTURE_DIFF_ROWS: readonly ArchitectureDiffRow[] = [
   {
     area: 'Runtime',
-    oxidir: '8.71 MiB Rust + GPUI 0.2.2; no Electron, WebView2, or .NET',
+    oxidir: '8.71 MiB pure Rust + native GPU UI; no Electron, WebView2, or .NET',
     winui: 'Windows App SDK / .NET runtime',
     electron: 'Bundled Chromium / WebView2 + Node.js',
   },
@@ -126,7 +126,7 @@ export const ARCHITECTURE_DIFF_ROWS: readonly ArchitectureDiffRow[] = [
   },
   {
     area: 'List Render',
-    oxidir: 'Virtualized GPUI uniform_list + idle GPU trim',
+    oxidir: 'Virtualized GPU list + idle GPU trim',
     winui: 'Retained XAML virtualization',
     electron: 'HTML/CSS layout + DOM recycling',
   },
@@ -147,13 +147,13 @@ export interface ThreadMapNode {
 
 export const THREAD_MAP_NODES: readonly ThreadMapNode[] = [
   {
-    id: 'gpui-ui',
+    id: 'gpu-ui',
     lane: 'main',
     laneBadge: 'Main Thread · UI',
-    title: 'Zed GPUI 0.2.2 UI',
+    title: 'UI Main Thread',
     shortModules: 'src/ui/',
     summary:
-      'Virtualized uniform_list, dual-pane state, 4 live themes, instant 0 ms DirCache reads.',
+      'Virtualized GPU list, dual-pane state, 4 live themes, instant 0 ms DirCache reads.',
     description:
       'Drives dual-pane split view, multi-tab navigation, Quick Look, Command Palette, and live themes at 60+ fps. Never performs blocking Win32 filesystem I/O, COM calls, or image decoding on the render loop.',
     sourceModules: [
@@ -162,14 +162,14 @@ export const THREAD_MAP_NODES: readonly ThreadMapNode[] = [
       'src/ui/file_list.rs',
       'src/ui/theme.rs',
     ],
-    primitives: ['GPUI uniform_list', '0 ms DirCache read', '4 live themes & fonts'],
+    primitives: ['Virtualized GPU list', '0 ms DirCache read', '4 live themes & fonts'],
     guarantee:
-      'Every frame stays responsive under 100,000+ file directories because zero disk enumeration or COM work executes on the GPUI main thread.',
+      'Every frame stays responsive under 100,000+ file directories because zero disk enumeration or COM work executes on the UI main thread.',
   },
   {
     id: 'win32-scanner',
     lane: 'worker',
-    laneBadge: 'Background Worker · GPUI-free',
+    laneBadge: 'Background Worker · Off-Thread',
     title: 'Win32 Scanner',
     shortModules: 'scanner.rs',
     summary: 'FindFirstFileExW large-fetch + generation cancel',
@@ -183,7 +183,7 @@ export const THREAD_MAP_NODES: readonly ThreadMapNode[] = [
   {
     id: 'cache-sort-watch',
     lane: 'worker',
-    laneBadge: 'Background Worker · GPUI-free',
+    laneBadge: 'Background Worker · Off-Thread',
     title: 'Cache · Sort · Watch',
     shortModules: 'cache.rs, filter.rs, watcher.rs',
     summary: '16-folder LRU, parallel sort >20k, 250 ms watch',
@@ -197,7 +197,7 @@ export const THREAD_MAP_NODES: readonly ThreadMapNode[] = [
   {
     id: 'com-sta-ops',
     lane: 'worker',
-    laneBadge: 'Background Worker · GPUI-free',
+    laneBadge: 'Background Worker · Off-Thread',
     title: 'COM STA Shell Ops',
     shortModules: 'ops.rs, recycle_bin.rs, ole_drag.rs, shell_menu.rs',
     summary: 'IFileOperation, $I/$R Bin, drag-out, Shift+F10',
@@ -216,7 +216,7 @@ export const THREAD_MAP_NODES: readonly ThreadMapNode[] = [
   {
     id: 'async-thumbs-preview',
     lane: 'worker',
-    laneBadge: 'Background Worker · GPUI-free',
+    laneBadge: 'Background Worker · Off-Thread',
     title: 'Async Thumbs & Preview',
     shortModules: 'thumbs.rs, preview.rs',
     summary: 'IShellItemImageFactory, Quick Look, idle GPU trim',
