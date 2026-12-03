@@ -142,29 +142,6 @@ html {
   }
 }
 
-/* Architecture data-packet pulse traveling upward along connector hairlines */
-@keyframes archPacketUp {
-  0% {
-    transform: translate3d(0, 18px, 0);
-    opacity: 0;
-  }
-  18% {
-    opacity: 0.95;
-  }
-  82% {
-    opacity: 0.95;
-  }
-  100% {
-    transform: translate3d(0, -18px, 0);
-    opacity: 0;
-  }
-}
-
-.arch-packet-dot {
-  animation: archPacketUp 2.2s linear infinite;
-  will-change: transform, opacity;
-}
-
 /* Fine-pointer hover lifts gated behind hover capability */
 .hover-lift {
   transition: transform 160ms var(--ease-out), border-color 160ms var(--ease-out), background-color 160ms var(--ease-out);
@@ -219,7 +196,6 @@ html {
     transform: none;
   }
 
-  .arch-packet-dot,
   .cta-sheen {
     animation: none;
     display: none;

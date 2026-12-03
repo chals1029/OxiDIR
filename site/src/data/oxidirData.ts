@@ -132,13 +132,24 @@ export const ARCHITECTURE_DIFF_ROWS: readonly ArchitectureDiffRow[] = [
   },
 ] as const;
 
+export type ArchNodeId =
+  | 'root'
+  | 'updater'
+  | 'verify'
+  | 'ui-main'
+  | 'gpu-list'
+  | 'gpu-trim'
+  | 'scanner'
+  | 'cache-sort'
+  | 'shell-ops'
+  | 'thumbs';
+
 export interface ThreadMapNode {
-  id: string;
-  lane: 'main' | 'worker';
+  id: ArchNodeId;
+  lane: 'root' | 'guard' | 'main' | 'worker';
   laneBadge: string;
   title: string;
-  shortModules: string;
-  summary: string;
+  sublabel: string;
   description: string;
   sourceModules: readonly string[];
   primitives: readonly string[];
@@ -147,85 +158,138 @@ export interface ThreadMapNode {
 
 export const THREAD_MAP_NODES: readonly ThreadMapNode[] = [
   {
-    id: 'gpu-ui',
+    id: 'root',
+    lane: 'root',
+    laneBadge: 'Entry · Single Binary',
+    title: 'OxiDIR.exe',
+    sublabel: '8.71 MiB Single EXE',
+    description:
+      'Single portable Windows x64 executable combining the native GPU-accelerated UI shell and direct Win32 filesystem engine with 0 child processes during normal browsing.',
+    sourceModules: ['src/main.rs', 'src/config.rs'],
+    primitives: ['8.71 MiB (9,135,104 B)', 'No Electron, WebView2, or .NET', 'Atomic JSON config'],
+    guarantee:
+      'Runs the update readiness handshake on launch, migrates config atomically, and starts with 0 background helper subprocesses.',
+  },
+  {
+    id: 'updater',
+    lane: 'guard',
+    laneBadge: 'Self-Updater Guard',
+    title: 'Atomic Updater',
+    sublabel: 'CreateHardLinkW + POSIX',
+    description:
+      'Optional, toggleable GitHub Releases update check and on-demand downloader over WinHTTP TLS 1.2+ with a strict 4-host allowlist and manual per-hop redirect validation.',
+    sourceModules: ['src/fs/updater.rs'],
+    primitives: ['WinHTTP TLS 1.2+', 'CreateHardLinkW', 'FileRenameInfoEx POSIX'],
+    guarantee:
+      'Stages the new OxiDIR.exe under %LOCALAPPDATA%\\OxiDIR\\updates\\ first and swaps in a single atomic NTFS syscall without interrupting active work until restart.',
+  },
+  {
+    id: 'verify',
+    lane: 'guard',
+    laneBadge: 'Self-Updater Guard',
+    title: 'SHA-256 & Rollback',
+    sublabel: 'Readiness Handshake',
+    description:
+      'Verifies every staged download against GitHub release asset digests (falling back to SHA256SUMS.txt) and valid Windows PE headers before any swap, then confirms startup health via a readiness handshake.',
+    sourceModules: ['src/fs/updater.rs', 'src/main.rs'],
+    primitives: ['Asset digest / SHA256SUMS.txt', 'PE header validation', 'Readiness handshake'],
+    guarantee:
+      'Fail-closed by design: hash or PE mismatches abort before replacing OxiDIR.exe, and failed post-swap launches automatically roll back to the previous hard-linked executable.',
+  },
+  {
+    id: 'ui-main',
     lane: 'main',
     laneBadge: 'Main Thread · UI',
     title: 'UI Main Thread',
-    shortModules: 'src/ui/',
-    summary:
-      'Virtualized GPU list, dual-pane state, 4 live themes, instant 0 ms DirCache reads.',
+    sublabel: 'src/ui/ · 0 ms blocking',
     description:
-      'Drives dual-pane split view, multi-tab navigation, Quick Look, Command Palette, and live themes at 60+ fps. Never performs blocking Win32 filesystem I/O, COM calls, or image decoding on the render loop.',
-    sourceModules: [
-      'src/main.rs',
-      'src/ui/mod.rs',
-      'src/ui/file_list.rs',
-      'src/ui/theme.rs',
-    ],
-    primitives: ['Virtualized GPU list', '0 ms DirCache read', '4 live themes & fonts'],
+      'Coordinates tabs, dual-pane split state, Quick Access sidebar, and Command Palette responsiveness while delegating directory scans, file jobs, and thumbnail decoding off-thread.',
+    sourceModules: ['src/ui/mod.rs', 'src/ui/titlebar.rs', 'src/ui/toolbar.rs', 'src/ui/sidebar.rs'],
+    primitives: ['Non-blocking event loop', '0 ms DirCache read', 'Async channel receiver'],
     guarantee:
-      'Every frame stays responsive under 100,000+ file directories because zero disk enumeration or COM work executes on the UI main thread.',
+      'Heavy directory scans, IFileOperation jobs, and thumbnail decodes stay off the UI main thread—keeping input and scrolling responsive across 100,000+ file folders.',
   },
   {
-    id: 'win32-scanner',
+    id: 'gpu-list',
+    lane: 'main',
+    laneBadge: 'Main Thread · Render',
+    title: 'Virtualized GPU List',
+    sublabel: 'Dual-Pane · 4 Themes',
+    description:
+      'Virtualizes visible file rows and grid tiles across single or Dual-Pane Split View (F3), rendering live Obsidian, Midnight, Pure Black, and Frosted Light themes.',
+    sourceModules: ['src/ui/file_list.rs', 'src/ui/theme.rs', 'src/ui/overlays.rs', 'src/ui/status_bar.rs'],
+    primitives: ['Virtualized GPU list', 'Dual-Pane Split (F3)', '4 live themes & fonts'],
+    guarantee:
+      'Only visible viewport items are measured and drawn on the GPU, avoiding full-folder visual tree inflation.',
+  },
+  {
+    id: 'gpu-trim',
+    lane: 'main',
+    laneBadge: 'Main Thread · Memory',
+    title: 'Idle GPU Trim',
+    sublabel: '36.29 MiB Private RAM',
+    description:
+      'Maintains a 36.29 MiB idle private memory footprint in a single process by automatically trimming decoded thumbnail textures and scratch surfaces when idle or leaving folders.',
+    sourceModules: ['src/ui/mod.rs', 'src/fs/thumbs.rs'],
+    primitives: ['36.29 MiB PrivateMemorySize64', 'Idle GPU texture trim', '0 child processes'],
+    guarantee:
+      'Idle GPU texture trimming keeps memory bounded across long browsing sessions instead of accumulating decoded bitmaps.',
+  },
+  {
+    id: 'scanner',
     lane: 'worker',
-    laneBadge: 'Background Worker · Off-Thread',
+    laneBadge: 'Off-Thread Worker · src/fs/',
     title: 'Win32 Scanner',
-    shortModules: 'scanner.rs',
-    summary: 'FindFirstFileExW large-fetch + generation cancel',
+    sublabel: 'FindFirstFileExW · 116.88ms',
     description:
-      'Enumerates NTFS directories on background threads using FindFirstFileExW with FindExInfoBasic and FIND_FIRST_EX_LARGE_FETCH, skipping unused short 8.3 names and metadata overhead.',
+      'Measures 116.88 ms in the synchronous 100k NTFS benchmark (bench_win32_scan_100k_real_fs) and runs on background worker threads inside the app so enumeration never blocks the UI.',
     sourceModules: ['src/fs/scanner.rs', 'src/fs/drives.rs', 'src/fs/search.rs'],
-    primitives: ['FindFirstFileExW', 'FindExInfoBasic', 'FIND_FIRST_EX_LARGE_FETCH'],
+    primitives: ['FindFirstFileExW', 'FindExInfoBasic + LARGE_FETCH', 'AtomicU64 generation cancel'],
     guarantee:
-      'AtomicU64 / AtomicBool generation counters abort stale folder reads immediately when you switch tabs or folders mid-scan.',
+      'AtomicU64 scan generation counters (polled every 1,024 entries) cancel superseded folder reads when you navigate away mid-scan.',
   },
   {
-    id: 'cache-sort-watch',
+    id: 'cache-sort',
     lane: 'worker',
-    laneBadge: 'Background Worker · Off-Thread',
+    laneBadge: 'Off-Thread Worker · src/fs/',
     title: 'Cache · Sort · Watch',
-    shortModules: 'cache.rs, filter.rs, watcher.rs',
-    summary: '16-folder LRU, parallel sort >20k, 250 ms watch',
+    sublabel: 'DirCache 0ms · 250ms',
     description:
-      'Serves recently visited folders at 0 ms from a 16-folder DirCache LRU, switches to zero-dependency std::thread::scope parallel natural merge-sort above 20,000 items, and coalesces live changes.',
+      'Serves warm folder switches in 0 ms from a 16-folder DirCache LRU, switches to parallel std::thread::scope natural merge-sort above 20,000 items, and watches live changes.',
     sourceModules: ['src/fs/cache.rs', 'src/fs/filter.rs', 'src/fs/watcher.rs'],
-    primitives: ['16-folder DirCache LRU', 'std::thread::scope (>20k)', 'ReadDirectoryChangesW'],
+    primitives: ['0 ms 16-folder DirCache', 'std::thread::scope (>20k)', 'ReadDirectoryChangesW 250ms'],
     guarantee:
-      'ReadDirectoryChangesW debounces bursty filesystem writes over a 250 ms window so live build outputs never flood the UI with redundant refreshes.',
+      'ReadDirectoryChangesW coalesces bursty filesystem writes over a 250 ms debounce window so build outputs never flood the UI.',
   },
   {
-    id: 'com-sta-ops',
+    id: 'shell-ops',
     lane: 'worker',
-    laneBadge: 'Background Worker · Off-Thread',
-    title: 'COM STA Shell Ops',
-    shortModules: 'ops.rs, recycle_bin.rs, ole_drag.rs, shell_menu.rs',
-    summary: 'IFileOperation, $I/$R Bin, drag-out, Shift+F10',
+    laneBadge: 'Off-Thread Worker · src/fs/',
+    title: 'COM STA File Ops',
+    sublabel: 'IFileOperation · $I/$R',
     description:
-      'Executes Windows shell operations on isolated COM STA threads—covering progress-tracked IFileOperation jobs, native $I/$R Recycle Bin restore, deferred CF_HDROP drag-out, and Shift+F10 context menus.',
+      'Isolates copy, move, rename, Recycle-Bin-only delete jobs, native $I/$R restore, and Shift+F10 shell context menus onto dedicated COM STA workers (while CF_HDROP OLE drag-out runs deferred on the foreground UI thread).',
     sourceModules: [
       'src/fs/ops.rs',
       'src/fs/recycle_bin.rs',
-      'src/fs/ole_drag.rs',
       'src/fs/shell_menu.rs',
     ],
-    primitives: ['IFileOperation (FOF_ALLOWUNDO)', '$I/$R Recycle Bin', 'CF_HDROP + IContextMenu'],
+    primitives: ['IFileOperation (FOF_ALLOWUNDO)', '$I/$R Recycle Bin restore', 'Isolated STA Shift+F10'],
     guarantee:
-      'Isolates third-party shell extensions and blocking Windows file dialogs inside dedicated STA workers so Explorer hooks can never hang OxiDIR.',
+      'Uses per-job AtomicBool cancellation flags and isolated STA apartments so slow third-party shell hooks or large file jobs never stall UI frames.',
   },
   {
-    id: 'async-thumbs-preview',
+    id: 'thumbs',
     lane: 'worker',
-    laneBadge: 'Background Worker · Off-Thread',
-    title: 'Async Thumbs & Preview',
-    shortModules: 'thumbs.rs, preview.rs',
-    summary: 'IShellItemImageFactory, Quick Look, idle GPU trim',
+    laneBadge: 'Off-Thread Worker · src/fs/',
+    title: 'Thumbs & Preview',
+    sublabel: 'IShellItemImageFactory',
     description:
-      'Decodes image, video, and document previews off-thread via Windows Shell IShellItemImageFactory and pure-Rust parsers for Quick Look (Space), feeding textures back asynchronously.',
+      'Extracts image and video thumbnails asynchronously via Windows Shell IShellItemImageFactory and decodes text, code, and .zip contents for Space Quick Look off-thread.',
     sourceModules: ['src/fs/thumbs.rs', 'src/fs/preview.rs', 'src/ui/preview_pane.rs'],
-    primitives: ['IShellItemImageFactory STA', 'Quick Look (Space)', 'Idle GPU texture trim'],
+    primitives: ['IShellItemImageFactory STA', 'Quick Look (Space)', 'Zip-Slip-safe ZIP preview'],
     guarantee:
-      'Pending thumbnail decodes cancel automatically on scroll or folder exit, and idle GPU textures are trimmed cleanly to keep memory flat.',
+      'Off-thread decoding prevents large image/video files or archives from blocking directory scrolling or Quick Look opening.',
   },
 ] as const;
 

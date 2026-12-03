@@ -27,7 +27,7 @@ const CARD_DELAYS = [0, 0.065, 0.115, 0.155] as const;
 export function FeatureCraft() {
   const [themeId, setThemeId] = useState<OxiThemeId>('obsidian');
   const sectionRef = useRef<HTMLElement | null>(null);
-  const isInView = useInView(sectionRef, { once: true, amount: 0.12 });
+  const isInView = useInView(sectionRef, { once: true, amount: 'some' });
   const reduceMotion = Boolean(useReducedMotion());
 
   const showCards = reduceMotion || isInView;

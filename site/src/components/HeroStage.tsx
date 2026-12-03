@@ -87,26 +87,18 @@ export function HeroStage() {
         </motion.div>
 
         <motion.h1
-          initial={
-            prefersReduced
-              ? { opacity: 0 }
-              : { opacity: 0, y: 18, clipPath: 'inset(0 0 100% 0)' }
-          }
-          animate={
-            prefersReduced
-              ? { opacity: 1 }
-              : { opacity: 1, y: 0, clipPath: 'inset(0 0 0% 0)' }
-          }
+          initial={prefersReduced ? { opacity: 0 } : { opacity: 0, y: 14 }}
+          animate={{ opacity: 1, y: 0 }}
           transition={
             prefersReduced
               ? REDUCED_INSTANT
               : {
-                  duration: 0.52,
+                  duration: 0.48,
                   delay: 0.06,
                   ease: EASE_OUT_STRONG,
                 }
           }
-          className="text-balance font-bold leading-[0.98] tracking-[-0.035em] text-[#F4F6FB]"
+          className="text-balance pb-1 font-bold leading-[1.03] tracking-[-0.035em] text-[#F4F6FB]"
           style={{ fontSize: 'clamp(2.55rem, 6vw, 4.95rem)' }}
         >
           Never-freeze file explorer for Windows.

@@ -106,7 +106,7 @@ function AnimatedKpiValue({
 export function SpeedCompare() {
   const [replayCount, setReplayCount] = useState(0);
   const sectionRef = useRef<HTMLElement | null>(null);
-  const isInView = useInView(sectionRef, { once: true, amount: 0.15 });
+  const isInView = useInView(sectionRef, { once: true, amount: 'some' });
   const reduceMotion = Boolean(useReducedMotion());
 
   const activeRun = reduceMotion || isInView || replayCount > 0;

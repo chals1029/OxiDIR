@@ -10,7 +10,7 @@ import {
 
 export function FooterCta() {
   const footerRef = useRef<HTMLElement | null>(null);
-  const isInView = useInView(footerRef, { once: true, amount: 0.25 });
+  const isInView = useInView(footerRef, { once: true, amount: 'some' });
   const reduceMotion = Boolean(useReducedMotion());
 
   const show = reduceMotion || isInView;
