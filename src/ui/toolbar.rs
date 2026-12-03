@@ -268,11 +268,20 @@ pub fn render_toolbar(
                     el.cursor_pointer()
                         .hover(|s| s.bg(t.surface_hover))
                         .active(|s| s.opacity(0.86))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sort_menu_open = !this.sort_menu_open;
-                            this.context_menu = None;
-                            cx.notify();
-                        }))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                if this.sort_dismissed_at_pos == Some(ev.position) {
+                                    this.sort_dismissed_at_pos = None;
+                                } else {
+                                    this.sort_dismissed_at_pos = None;
+                                    this.sort_menu_open = !this.sort_menu_open;
+                                    this.context_menu = None;
+                                }
+                                cx.notify();
+                            }),
+                        )
                 })
                 .child(
                     svg()
@@ -621,8 +630,26 @@ pub fn render_sort_popover(
         .flex()
         .flex_col()
         .gap(px(2.0))
-        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_mouse_down_out(cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
             this.sort_menu_open = false;
+            if ev.button == MouseButton::Left {
+                this.sort_dismissed_at_pos = Some(ev.position);
+                cx.spawn(async move |this, cx| {
+                    let _ = this.update(cx, |app, _| {
+                        app.sort_dismissed_at_pos = None;
+                    });
+                })
+                .detach();
+            } else {
+                this.sort_dismissed_at_pos = None;
+            }
             cx.notify();
         }))
         .child(

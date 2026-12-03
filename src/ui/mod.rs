@@ -30,7 +30,7 @@ use oxidir::fs::{
     create_new_text_file, download_and_apply_update_async, empty_recycle_bin_async,
     execute_batch_rename_async, extract_zip_async, filter_and_sort, find_duplicates_async,
     format_size, is_ctrl_down, list_recycle_bin_async, load_sidebar_roots_async, open_in_explorer,
-    open_item, open_with_dialog, preview_batch_rename, restore_recycle_items_async,
+    open_item, open_with_dialog_async, preview_batch_rename, restore_recycle_items_async,
     run_redo_step_async, run_undo_step_async, same_volume, set_desktop_wallpaper_async,
     show_properties_dialog, show_shell_context_menu_async, start_ole_drag_out,
     unique_extract_subfolder, unique_zip_dest, validate_file_name,
@@ -463,6 +463,13 @@ pub enum UpdateUiState {
     Error(String),
 }
 
+#[derive(Debug, Clone)]
+pub enum ShellMenuTarget {
+    AutoSelection,
+    ExplicitItems(Vec<PathBuf>),
+    FolderBackground(PathBuf),
+}
+
 pub struct ChalzFilesApp {
     pub focus_handle: FocusHandle,
     pub config: AppConfig,
@@ -503,6 +510,7 @@ pub struct ChalzFilesApp {
     pub rename_state: Option<RenameState>,
     pub rename_input: Entity<ChalzInput>,
     pub sort_menu_open: bool,
+    pub sort_dismissed_at_pos: Option<Point<Pixels>>,
     pub settings_open: bool,
     pub settings_scroll_handle: ScrollHandle,
     pub update_state: UpdateUiState,
@@ -680,6 +688,7 @@ impl ChalzFilesApp {
             rename_state: None,
             rename_input,
             sort_menu_open: false,
+            sort_dismissed_at_pos: None,
             settings_open: false,
             settings_scroll_handle: ScrollHandle::new(),
             update_state: UpdateUiState::Idle,
@@ -941,18 +950,28 @@ impl ChalzFilesApp {
 
     pub fn toggle_pin_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let norm = normalize_cmp_path(&path);
-        if let Some(pos) = self
+        let added = if let Some(pos) = self
             .config
             .pinned_items
             .iter()
             .position(|p| normalize_cmp_path(p) == norm)
         {
             self.config.pinned_items.remove(pos);
+            false
         } else {
             self.config.pinned_items.push(path);
-        }
+            true
+        };
         self.context_menu = None;
         self.save_config();
+        self.show_status_toast(
+            if added {
+                "Added to Favorites"
+            } else {
+                "Removed from Favorites"
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -1696,6 +1715,12 @@ impl ChalzFilesApp {
         let sort_col = self.sort_col();
         let sort_order = self.sort_order();
         let show_hidden = self.config.show_hidden;
+        let is_grid = self.config.view_mode == ViewMode::Grid;
+        let grid_cols = if is_grid {
+            self.grid_cols(self.last_viewport_w)
+        } else {
+            1
+        };
         let active_id = self.tab().id;
 
         let Some(tab) = self.tab_by_id_mut(tab_id) else {
@@ -1760,7 +1785,21 @@ impl ChalzFilesApp {
 
                 let pending = tab.pending_select_name.take();
                 let pending_multi = std::mem::take(&mut tab.pending_select_names);
-                if let Some((target_name, _start_rename)) = pending.as_ref() {
+                let mut cleared_filter = false;
+                if let Some((target_name, start_rename)) = pending.as_ref() {
+                    if *start_rename
+                        && !tab.filter_query.is_empty()
+                        && !tab.filtered_indices.iter().any(|&idx| {
+                            tab.entries[idx as usize]
+                                .name
+                                .as_str()
+                                .eq_ignore_ascii_case(target_name)
+                        })
+                    {
+                        tab.filter_query.clear();
+                        tab.recompute_filter_sort(sort_col, sort_order, show_hidden);
+                        cleared_filter = true;
+                    }
                     if let Some((vis_ix, &entry_idx)) = tab
                         .filtered_indices
                         .iter()
@@ -1775,8 +1814,9 @@ impl ChalzFilesApp {
                         tab.selected.insert(entry_idx);
                         tab.anchor_vis = Some(vis_ix);
                         tab.focused_vis = Some(vis_ix);
+                        let scroll_ix = if is_grid { vis_ix / grid_cols } else { vis_ix };
                         tab.scroll_handle
-                            .scroll_to_item(vis_ix, ScrollStrategy::Center);
+                            .scroll_to_item(scroll_ix, ScrollStrategy::Center);
                     }
                 } else if !pending_multi.is_empty() {
                     let wanted: HashSet<String> = pending_multi
@@ -1799,8 +1839,9 @@ impl ChalzFilesApp {
                     if let Some(vis_ix) = first_vis {
                         tab.anchor_vis = Some(vis_ix);
                         tab.focused_vis = Some(vis_ix);
+                        let scroll_ix = if is_grid { vis_ix / grid_cols } else { vis_ix };
                         tab.scroll_handle
-                            .scroll_to_item(vis_ix, ScrollStrategy::Center);
+                            .scroll_to_item(scroll_ix, ScrollStrategy::Center);
                     }
                 } else if was_silent && !prev_selected_names.is_empty() {
                     for (vis_ix, &entry_idx) in tab.filtered_indices.iter().enumerate() {
@@ -1821,6 +1862,9 @@ impl ChalzFilesApp {
                 self.dir_cache.insert(&cache_path, cache_entries);
 
                 if tab_id == active_id {
+                    if cleared_filter {
+                        self.filter_input.update(cx, |i, cx| i.set_text("", false, cx));
+                    }
                     self.config.last_path = Some(path);
                     self.save_config();
                     self.sync_preview_for_selection(cx);
@@ -2190,6 +2234,8 @@ impl ChalzFilesApp {
         self.active_tab = self.tabs.len() - 1;
         self.rename_state = None;
         self.context_menu = None;
+        self.sort_menu_open = false;
+        self.sort_dismissed_at_pos = None;
         self.settings_open = false;
         self.path_editing = false;
         let query = self.tab().filter_query.clone();
@@ -2218,6 +2264,8 @@ impl ChalzFilesApp {
         self.active_tab = index;
         self.rename_state = None;
         self.context_menu = None;
+        self.sort_menu_open = false;
+        self.sort_dismissed_at_pos = None;
         self.settings_open = false;
         self.path_editing = false;
         let query = self.tab().filter_query.clone();
@@ -2249,6 +2297,8 @@ impl ChalzFilesApp {
         }
         self.rename_state = None;
         self.context_menu = None;
+        self.sort_menu_open = false;
+        self.sort_dismissed_at_pos = None;
         self.settings_open = false;
         self.path_editing = false;
         let query = self.tab().filter_query.clone();
@@ -2294,6 +2344,7 @@ impl ChalzFilesApp {
         self.right_pane
             .recompute_filter_sort(col, next_order, show_hidden);
         self.sort_menu_open = false;
+        self.sort_dismissed_at_pos = None;
         cx.notify();
     }
 
@@ -2769,17 +2820,32 @@ impl ChalzFilesApp {
     }
 
     pub fn copy_selected(&mut self, is_cut: bool, cx: &mut Context<Self>) {
+        self.context_menu = None;
         let paths = self.selected_paths();
         if paths.is_empty() {
+            cx.notify();
             return;
         }
+        let count = paths.len();
         self.clipboard = Some(FileClipboard { paths, is_cut });
-        self.context_menu = None;
-        cx.notify();
+        self.show_status_toast(
+            if is_cut {
+                format!("Cut {count} {}", if count == 1 { "item" } else { "items" })
+            } else {
+                format!("Copied {count} {}", if count == 1 { "item" } else { "items" })
+            },
+            cx,
+        );
     }
 
     pub fn paste_into_current(&mut self, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        if self.tab().is_recycle_bin {
+            cx.notify();
+            return;
+        }
         let Some(clip) = self.clipboard.clone() else {
+            cx.notify();
             return;
         };
         let dest_dir = self.tab().path.clone();
@@ -2795,14 +2861,21 @@ impl ChalzFilesApp {
                 dest_dir,
             }
         };
-        self.context_menu = None;
         self.submit_file_op(req);
         cx.notify();
     }
 
     pub fn create_new_folder(&mut self, cx: &mut Context<Self>) {
-        let parent_dir = self.tab().path.clone();
         self.context_menu = None;
+        if self.tab().is_recycle_bin {
+            cx.notify();
+            return;
+        }
+        self.settings_open = false;
+        if !self.tab().filter_query.is_empty() {
+            self.clear_filter(cx);
+        }
+        let parent_dir = self.tab().path.clone();
         self.submit_file_op(FileOpRequest::CreateFolder {
             parent_dir,
             name: None,
@@ -2811,11 +2884,12 @@ impl ChalzFilesApp {
     }
 
     pub fn delete_selected_to_recycle_bin(&mut self, cx: &mut Context<Self>) {
+        self.context_menu = None;
         let targets = self.selected_paths();
         if targets.is_empty() {
+            cx.notify();
             return;
         }
-        self.context_menu = None;
         self.submit_file_op(FileOpRequest::DeleteToRecycleBin { targets });
         cx.notify();
     }
@@ -3019,9 +3093,17 @@ impl ChalzFilesApp {
 
     pub fn open_with_path(&mut self, path: &Path, cx: &mut Context<Self>) {
         self.context_menu = None;
-        if let Err(e) = open_with_dialog(path) {
-            self.op_error = Some(e);
-        }
+        self.op_error = None;
+        let rx = open_with_dialog_async(path.to_path_buf());
+        cx.spawn(async move |this, cx| {
+            if let Ok(Err(e)) = rx.recv_async().await {
+                let _ = this.update(cx, |app, cx| {
+                    app.op_error = Some(e);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
         cx.notify();
     }
 
@@ -3041,7 +3123,10 @@ impl ChalzFilesApp {
             if let Ok(res) = rx.recv_async().await {
                 let _ = this.update(cx, |app, cx| {
                     match res {
-                        Ok(()) => app.op_error = None,
+                        Ok(()) => {
+                            app.op_error = None;
+                            app.show_status_toast("Desktop background updated", cx);
+                        }
                         Err(e) => app.op_error = Some(e),
                     }
                     cx.notify();
@@ -3054,30 +3139,91 @@ impl ChalzFilesApp {
 
     pub fn create_new_text_document_in_pane(&mut self, pane: PaneId, cx: &mut Context<Self>) {
         self.context_menu = None;
+        self.sort_menu_open = false;
+        if self.pane(pane).is_recycle_bin {
+            cx.notify();
+            return;
+        }
+        self.settings_open = false;
         self.set_active_pane(pane, cx);
+        if !self.pane(pane).filter_query.is_empty() {
+            self.clear_filter(cx);
+        }
         let dir = self.pane(pane).path.clone();
         let tab_id = self.pane(pane).id;
-        match create_new_text_file(&dir) {
-            Ok(created_path) => {
-                self.undo_stack.push(UndoEntry::CreateFile {
-                    path: created_path.clone(),
-                    recycled_after_filetime: None,
-                });
-                self.dir_cache.invalidate(&dir);
-                if let Some(name) = created_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .filter(|s| !s.is_empty())
-                {
-                    self.pane_mut(pane).pending_select_name = Some((name, true));
-                }
-                self.start_scan_for_tab_id(tab_id, true, cx);
-            }
-            Err(e) => {
-                self.op_error = Some(e);
-                cx.notify();
-            }
+        self.watcher.suppress_for(Duration::from_millis(600));
+        cx.notify();
+
+        let (tx, rx) = flume::bounded(1);
+        let dir_worker = dir.clone();
+        let spawned = std::thread::Builder::new()
+            .name("chalz-new-txt".into())
+            .spawn(move || {
+                let _ = tx.send(create_new_text_file(&dir_worker));
+            });
+        if let Err(e) = spawned {
+            self.op_error = Some(format!("Could not start text file creation: {e}"));
+            cx.notify();
+            return;
         }
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv_async().await {
+                let _ = this.update(cx, |app, cx| match res {
+                    Ok(created_path) => {
+                        app.watcher.suppress_for(Duration::from_millis(400));
+                        app.op_error = None;
+                        app.undo_stack.push(UndoEntry::CreateFile {
+                            path: created_path.clone(),
+                            recycled_after_filetime: None,
+                        });
+                        app.dir_cache.invalidate(&dir);
+                        let created_name = created_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .filter(|s| !s.is_empty());
+                        if let Some(name) = created_name {
+                            let target_pane = if app.tab().id == tab_id {
+                                Some(PaneId::Left)
+                            } else if app.right_pane.id == tab_id {
+                                Some(PaneId::Right)
+                            } else {
+                                None
+                            };
+                            if let Some(p) = target_pane {
+                                if normalize_cmp_path(&app.pane(p).path) == normalize_cmp_path(&dir)
+                                {
+                                    app.pane_mut(p).pending_select_name =
+                                        Some((name.clone(), true));
+                                }
+                            }
+                            app.show_status_toast(format!("Created {name}"), cx);
+                        }
+                        let dir_norm = normalize_cmp_path(&dir);
+                        let mut to_rescan = Vec::new();
+                        for tab in &app.tabs {
+                            if !tab.is_recycle_bin && normalize_cmp_path(&tab.path) == dir_norm {
+                                to_rescan.push(tab.id);
+                            }
+                        }
+                        if app.config.split_open
+                            && !app.right_pane.is_recycle_bin
+                            && normalize_cmp_path(&app.right_pane.path) == dir_norm
+                            && !to_rescan.contains(&app.right_pane.id)
+                        {
+                            to_rescan.push(app.right_pane.id);
+                        }
+                        for id in to_rescan {
+                            app.start_scan_for_tab_id(id, true, cx);
+                        }
+                    }
+                    Err(e) => {
+                        app.op_error = Some(e);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn has_text_input_focused(&self, window: &Window, cx: &gpui::App) -> bool {
@@ -3690,6 +3836,12 @@ impl ChalzFilesApp {
             && normalize_cmp_path(&self.tab().path) == normalize_cmp_path(&parent);
         if same_dir {
             if let Some(ref name) = file_name {
+                let is_grid = self.config.view_mode == ViewMode::Grid;
+                let cols = if is_grid {
+                    self.grid_cols(self.last_viewport_w)
+                } else {
+                    1
+                };
                 let tab = self.tab_mut();
                 if let Some((vis_ix, &entry_idx)) =
                     tab.filtered_indices.iter().enumerate().find(|(_, &idx)| {
@@ -3703,8 +3855,9 @@ impl ChalzFilesApp {
                     tab.selected.insert(entry_idx);
                     tab.anchor_vis = Some(vis_ix);
                     tab.focused_vis = Some(vis_ix);
+                    let scroll_ix = if is_grid { vis_ix / cols } else { vis_ix };
                     tab.scroll_handle
-                        .scroll_to_item(vis_ix, ScrollStrategy::Center);
+                        .scroll_to_item(scroll_ix, ScrollStrategy::Center);
                     self.sync_preview_for_selection(cx);
                     cx.notify();
                     return;
@@ -3788,7 +3941,16 @@ impl ChalzFilesApp {
             }
             PaletteCommandId::ShowMoreOptions => {
                 let pane = self.current_pane();
-                self.open_shell_context_menu_for_pane(pane, None, false, window, cx);
+                let bounds = window.bounds();
+                let center = Point::new(bounds.size.width * 0.5, bounds.size.height * 0.4);
+                self.open_shell_context_menu_for_pane(
+                    pane,
+                    ShellMenuTarget::AutoSelection,
+                    Some(center),
+                    false,
+                    window,
+                    cx,
+                );
             }
             PaletteCommandId::EmptyRecycleBin => {
                 if !self.tab().is_recycle_bin {
@@ -4955,6 +5117,7 @@ impl ChalzFilesApp {
     pub fn open_shell_context_menu_for_pane(
         &mut self,
         pane: PaneId,
+        target: ShellMenuTarget,
         window_pos: Option<Point<Pixels>>,
         extended_verbs: bool,
         window: &Window,
@@ -4966,30 +5129,72 @@ impl ChalzFilesApp {
             cx.notify();
             return;
         }
-        let bounds = window.bounds();
-        let scale = window.scale_factor();
-        let rel = window_pos.unwrap_or_else(|| {
-            Point::new(bounds.size.width * 0.5, bounds.size.height * 0.4)
+        let screen_pos = window_pos.map(|rel| {
+            let bounds = window.bounds();
+            let scale = window.scale_factor();
+            (
+                ((f32::from(bounds.origin.x) + f32::from(rel.x)) * scale).round() as i32,
+                ((f32::from(bounds.origin.y) + f32::from(rel.y)) * scale).round() as i32,
+            )
         });
-        let screen_pos = (
-            ((f32::from(bounds.origin.x) + f32::from(rel.x)) * scale).round() as i32,
-            ((f32::from(bounds.origin.y) + f32::from(rel.y)) * scale).round() as i32,
-        );
 
-        let selected = self.selected_paths_in_pane(pane);
-        let affected_dir = self.pane(pane).path.clone();
-        let req = if !selected.is_empty() {
-            ShellMenuRequest::Items {
-                paths: selected,
-                screen_pos: Some(screen_pos),
-                extended_verbs,
+        let pane_dir = self.pane(pane).path.clone();
+        let (affected_dir, req) = match target {
+            ShellMenuTarget::AutoSelection => {
+                let selected = self.selected_paths_in_pane(pane);
+                if !selected.is_empty() {
+                    (
+                        pane_dir,
+                        ShellMenuRequest::Items {
+                            paths: selected,
+                            screen_pos,
+                            extended_verbs,
+                        },
+                    )
+                } else {
+                    (
+                        pane_dir.clone(),
+                        ShellMenuRequest::FolderBackground {
+                            dir: pane_dir,
+                            screen_pos,
+                            extended_verbs,
+                        },
+                    )
+                }
             }
-        } else {
-            ShellMenuRequest::FolderBackground {
-                dir: affected_dir.clone(),
-                screen_pos: Some(screen_pos),
-                extended_verbs,
+            ShellMenuTarget::ExplicitItems(paths) => {
+                if paths.is_empty() {
+                    (
+                        pane_dir.clone(),
+                        ShellMenuRequest::FolderBackground {
+                            dir: pane_dir,
+                            screen_pos,
+                            extended_verbs,
+                        },
+                    )
+                } else {
+                    let parent = paths[0]
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or(pane_dir);
+                    (
+                        parent,
+                        ShellMenuRequest::Items {
+                            paths,
+                            screen_pos,
+                            extended_verbs,
+                        },
+                    )
+                }
             }
+            ShellMenuTarget::FolderBackground(dir) => (
+                dir.clone(),
+                ShellMenuRequest::FolderBackground {
+                    dir,
+                    screen_pos,
+                    extended_verbs,
+                },
+            ),
         };
         cx.notify();
 
@@ -5027,7 +5232,12 @@ impl ChalzFilesApp {
                             cx.notify();
                         });
                     }
-                    Ok(ShellMenuOutcome::Cancelled | ShellMenuOutcome::Busy) => {}
+                    Ok(ShellMenuOutcome::Cancelled) => {}
+                    Ok(ShellMenuOutcome::Busy) => {
+                        let _ = this.update(cx, |app, cx| {
+                            app.show_status_toast("Context menu is already open", cx);
+                        });
+                    }
                     Err(msg) => {
                         let _ = this.update(cx, |app, cx| {
                             app.op_error = Some(msg);
@@ -5058,8 +5268,20 @@ impl ChalzFilesApp {
             return;
         }
         let pane = self.current_pane();
-        let menu_pos = self.context_menu.as_ref().map(|m| m.position);
-        self.open_shell_context_menu_for_pane(pane, menu_pos, false, window, cx);
+        let bounds = window.bounds();
+        let menu_pos = self
+            .context_menu
+            .as_ref()
+            .map(|m| m.position)
+            .unwrap_or_else(|| Point::new(bounds.size.width * 0.5, bounds.size.height * 0.4));
+        self.open_shell_context_menu_for_pane(
+            pane,
+            ShellMenuTarget::AutoSelection,
+            Some(menu_pos),
+            false,
+            window,
+            cx,
+        );
     }
 
     fn visible_row_page_size(&self) -> usize {

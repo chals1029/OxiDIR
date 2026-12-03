@@ -1,12 +1,14 @@
 //! Sidebar roots (known folders + logical drives) and shell launch helpers.
 
+use std::ffi::OsString;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context};
 use compact_str::{format_compact, CompactString};
-use windows::core::{GUID, PCWSTR};
+use windows::core::{GUID, HRESULT, PCWSTR};
+use windows::Win32::Foundation::ERROR_CANCELLED;
 use windows::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW, GetVolumePathNameW,
 };
@@ -14,9 +16,10 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures,
     FOLDERID_Profile, FOLDERID_SkyDrive, FOLDERID_Videos, SHGetKnownFolderPath, SHObjectProperties,
-    ShellExecuteW, KF_FLAG_DEFAULT, SHOP_FILEPATH,
+    SHOpenWithDialog, ShellExecuteW, KF_FLAG_DEFAULT, OAIF_EXEC, OPENASINFO, SHOP_FILEPATH,
 };
 
+use super::ole_drag::{strip_verbatim_for_shell, OleGuard};
 use super::to_extended_path;
 use windows::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER, SW_SHOWNORMAL,
@@ -302,6 +305,7 @@ pub fn load_sidebar_roots_async() -> flume::Receiver<SidebarRoots> {
 }
 
 fn shell_open(target: &[u16]) -> anyhow::Result<()> {
+    let _com = super::ComApartment::sta();
     let verb = wide_str("open");
     // SAFETY: NUL-terminated wide strings that outlive the call.
     let result = unsafe {
@@ -324,13 +328,18 @@ fn shell_open(target: &[u16]) -> anyhow::Result<()> {
 
 /// Opens a file/folder with its default handler (`ShellExecuteW "open"`).
 pub fn open_item(path: &Path) -> anyhow::Result<()> {
-    shell_open(&wide_nul(path.as_os_str())).with_context(|| format!("Could not open {}", path.display()))
+    let clean = strip_verbatim_for_shell(path);
+    shell_open(&wide_nul(clean.as_os_str())).with_context(|| format!("Could not open {}", path.display()))
 }
 
 /// Opens Explorer with `path` selected.
 pub fn open_in_explorer(path: &Path) -> anyhow::Result<()> {
+    let clean = strip_verbatim_for_shell(&std::path::absolute(path)?);
+    let mut args = OsString::from("/select,\"");
+    args.push(clean.as_os_str());
+    args.push("\"");
     std::process::Command::new("explorer.exe")
-        .raw_arg(format!("/select,\"{}\"", path.display()))
+        .raw_arg(args)
         .spawn()
         .with_context(|| format!("Could not reveal {} in Explorer", path.display()))?;
     Ok(())
@@ -340,42 +349,50 @@ pub fn open_recycle_bin() -> anyhow::Result<()> {
     shell_open(&wide_str("shell:RecycleBinFolder")).context("Could not open the Recycle Bin")
 }
 
-/// Removes a `\\?\` / `\\?\UNC\` prefix; legacy shell APIs reject verbatim paths.
-fn strip_verbatim(path: &Path) -> PathBuf {
-    let raw = path.as_os_str().to_string_lossy();
-    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{unc}"))
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        PathBuf::from(rest)
-    } else {
-        path.to_path_buf()
+/// Opens the native Windows "Open with" dialog for `path` on a background STA thread,
+/// reporting validation or native dialog errors asynchronously over the returned channel.
+pub fn open_with_dialog_async(path: PathBuf) -> flume::Receiver<Result<(), String>> {
+    let (tx, rx) = flume::bounded(1);
+    let worker_tx = tx.clone();
+    if let Err(e) = std::thread::Builder::new()
+        .name("chalz-open-with".into())
+        .spawn(move || {
+            let result = (|| -> Result<(), String> {
+                let absolute =
+                    std::path::absolute(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                let metadata =
+                    std::fs::metadata(&absolute).map_err(|e| format!("{}: {e}", path.display()))?;
+                if !metadata.is_file() {
+                    return Err(format!("Open with requires a file: {}", path.display()));
+                }
+                let clean = strip_verbatim_for_shell(&absolute);
+                let ole = OleGuard::init();
+                if !ole.is_initialized() {
+                    return Err("Could not initialize OLE for the Open with dialog".into());
+                }
+                let file = wide_nul(clean.as_os_str());
+                let info = OPENASINFO {
+                    pcszFile: PCWSTR(file.as_ptr()),
+                    oaifInFlags: OAIF_EXEC,
+                    ..Default::default()
+                };
+                // SAFETY: the modal dialog runs on this OLE STA; the file buffer outlives the call.
+                if let Err(e) = unsafe { SHOpenWithDialog(None, &info) } {
+                    if e.code() != HRESULT::from_win32(ERROR_CANCELLED.0) {
+                        return Err(format!(
+                            "Could not open the Open with dialog for {}: {e}",
+                            clean.display()
+                        ));
+                    }
+                }
+                Ok(())
+            })();
+            let _ = worker_tx.send(result);
+        })
+    {
+        let _ = tx.send(Err(format!("Could not start the Open with dialog: {e}")));
     }
-}
-
-/// Opens the native Windows "Open with" dialog for `path` (non-blocking).
-pub fn open_with_dialog(path: &Path) -> Result<(), String> {
-    let clean = strip_verbatim(path);
-    let verb = wide_str("open");
-    let file = wide_str("rundll32.exe");
-    // OpenAs_RunDLL takes the rest of the command line verbatim, so the path must stay unquoted.
-    let params = wide_str(&format!("shell32.dll,OpenAs_RunDLL {}", clean.display()));
-    // SAFETY: NUL-terminated wide strings that outlive the call.
-    let result = unsafe {
-        ShellExecuteW(
-            None,
-            PCWSTR(verb.as_ptr()),
-            PCWSTR(file.as_ptr()),
-            PCWSTR(params.as_ptr()),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    let code = result.0 as isize;
-    if code > 32 {
-        Ok(())
-    } else {
-        Err(format!("Could not open the \"Open with\" dialog for {} (code {code})", clean.display()))
-    }
+    rx
 }
 
 /// Opens the native Windows File/Folder Properties dialog for `path` (`SHObjectProperties`).
@@ -383,10 +400,7 @@ pub fn open_with_dialog(path: &Path) -> Result<(), String> {
 /// Returns immediately: the shell hosts the modeless property sheet on its own thread inside
 /// this process, so it lives as long as the process does.
 pub fn show_properties_dialog(path: &Path) -> Result<(), String> {
-    let clean = strip_verbatim(path);
-    if !clean.exists() {
-        return Err(format!("Item not found: {}", clean.display()));
-    }
+    let clean = strip_verbatim_for_shell(path);
     let _com = super::ComApartment::sta();
     let file = wide_nul(clean.as_os_str());
     // SAFETY: `file` is a NUL-terminated buffer that outlives the call.
@@ -400,10 +414,15 @@ pub fn show_properties_dialog(path: &Path) -> Result<(), String> {
 
 /// Sets `path` as the desktop wallpaper via `SystemParametersInfoW(SPI_SETDESKWALLPAPER)`.
 pub fn set_desktop_wallpaper(path: &Path) -> Result<(), String> {
-    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let clean = strip_verbatim(&absolute);
-    if !clean.is_file() {
-        return Err(format!("Wallpaper image not found: {}", clean.display()));
+    let absolute = std::path::absolute(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let clean = strip_verbatim_for_shell(&absolute);
+    match std::fs::metadata(&absolute) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Err(format!("Wallpaper image is not a file: {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(format!("Wallpaper image not found: {}", path.display()));
+        }
+        Err(e) => return Err(format!("Could not read wallpaper image {}: {e}", path.display())),
     }
     let mut wide = wide_nul(clean.as_os_str());
     // SAFETY: `wide` is a NUL-terminated buffer that outlives the call.
@@ -422,30 +441,86 @@ pub fn set_desktop_wallpaper(path: &Path) -> Result<(), String> {
 /// can stall on hung apps, so it must never run on the UI thread.
 pub fn set_desktop_wallpaper_async(path: PathBuf) -> flume::Receiver<Result<(), String>> {
     let (tx, rx) = flume::bounded(1);
-    std::thread::Builder::new()
+    let worker_tx = tx.clone();
+    if let Err(e) = std::thread::Builder::new()
         .name("chalz-wallpaper".into())
         .spawn(move || {
-            let _ = tx.send(set_desktop_wallpaper(&path));
+            let _ = worker_tx.send(set_desktop_wallpaper(&path));
         })
-        .expect("failed to spawn wallpaper thread");
+    {
+        let _ = tx.send(Err(format!("Could not start the wallpaper thread: {e}")));
+    }
     rx
 }
 
 /// Creates an empty `New Text Document.txt` in `dir`, deduping to `New Text Document (N).txt`.
 /// Never overwrites an existing file.
 pub fn create_new_text_file(dir: &Path) -> Result<PathBuf, String> {
+    if dir.as_os_str().is_empty() {
+        return Err("Could not create a text document without a destination folder".into());
+    }
+    let clean_dir = strip_verbatim_for_shell(dir);
     for n in 1..=10_000u32 {
         let name = if n == 1 {
             "New Text Document.txt".to_string()
         } else {
             format!("New Text Document ({n}).txt")
         };
-        let candidate = dir.join(name);
+        let candidate = dir.join(&name);
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
-            Ok(_) => return Ok(candidate),
+            Ok(_) => return Ok(clean_dir.join(name)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(format!("Could not create {}: {e}", candidate.display())),
         }
     }
     Err(format!("Too many \"New Text Document\" files in {}", dir.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::bench::TempDir;
+
+    #[test]
+    fn create_text_file_preserves_existing_content_and_returns_plain_paths() {
+        let temp = TempDir::new("new_text");
+        let dir = temp.path();
+        let extended = to_extended_path(dir);
+        let first = create_new_text_file(dir).unwrap();
+        assert_eq!(first, dir.join("New Text Document.txt"));
+        std::fs::write(&first, "existing").unwrap();
+        let mut permissions = std::fs::metadata(&first).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&first, permissions).unwrap();
+
+        let (left, right) = std::thread::scope(|scope| {
+            let left = scope.spawn(|| create_new_text_file(&extended).unwrap());
+            let right = scope.spawn(|| create_new_text_file(&extended).unwrap());
+            (left.join().unwrap(), right.join().unwrap())
+        });
+        let mut paths = [left, right];
+        paths.sort();
+        assert_eq!(paths, [
+            dir.join("New Text Document (2).txt"),
+            dir.join("New Text Document (3).txt"),
+        ]);
+        assert!(paths.iter().all(|p| std::fs::metadata(p).unwrap().len() == 0));
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "existing");
+        let mut permissions = std::fs::metadata(&first).unwrap().permissions();
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&first, permissions).unwrap();
+    }
+
+    #[test]
+    fn create_text_file_reports_invalid_parent() {
+        let temp = TempDir::new("new_text_invalid");
+        let file = temp.path().join("file.txt");
+        std::fs::write(&file, "existing").unwrap();
+        assert!(create_new_text_file(Path::new("")).is_err());
+        for invalid in [file, temp.path().join("missing")] {
+            let error = create_new_text_file(&to_extended_path(&invalid)).unwrap_err();
+            assert!(error.contains("Could not create"), "{error}");
+            assert!(error.contains("New Text Document.txt"), "{error}");
+        }
+    }
 }

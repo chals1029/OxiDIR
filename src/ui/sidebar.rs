@@ -397,6 +397,7 @@ pub fn render_sidebar(
                                 .h(px((18.0 * z).round()))
                                 .flex_shrink_0()
                                 .rounded(px(999.0))
+                                .cursor_pointer()
                                 .opacity(0.0)
                                 .group_hover("custom-pin-row", |s| s.opacity(0.85))
                                 .hover(|s| s.opacity(1.0).bg(t.surface_active))
@@ -407,6 +408,9 @@ pub fn render_sidebar(
                                         this.toggle_pin_path(unpin_target.clone(), cx);
                                     }),
                                 )
+                                .on_click(|_, _, cx| {
+                                    cx.stop_propagation();
+                                })
                                 .child(
                                     svg()
                                         .path("icons/close.svg")

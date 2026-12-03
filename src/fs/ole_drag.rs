@@ -1,7 +1,8 @@
 //! OLE drag-out of files to other applications (Explorer, editors, mail clients, ...).
 
-use std::os::windows::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::ffi::OsString;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use windows::core::{BOOL, HRESULT, PCWSTR};
 use windows::Win32::Foundation::{DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, S_OK};
@@ -55,7 +56,7 @@ impl PidlVec {
     pub(crate) fn parse(paths: &[PathBuf]) -> Result<Self, String> {
         let mut pidls = PidlVec(Vec::with_capacity(paths.len()));
         for path in paths {
-            let clean = strip_verbatim(path);
+            let clean = strip_verbatim_for_shell(path);
             let wide: Vec<u16> = clean.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
             let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
             // SAFETY: NUL-terminated path that outlives the call; the PIDL is owned by `pidls`.
@@ -80,16 +81,40 @@ impl Drop for PidlVec {
     }
 }
 
-/// Removes a `\\?\` / `\\?\UNC\` prefix; shell parsing rejects verbatim paths.
+/// Unconditionally removes a `\\?\` / `\\?\UNC\` prefix for case-folded path comparison.
 pub(crate) fn strip_verbatim(path: &Path) -> PathBuf {
-    let raw = path.as_os_str().to_string_lossy();
-    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{unc}"))
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        PathBuf::from(rest)
-    } else {
-        path.to_path_buf()
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return path.to_path_buf();
+    };
+    let (skip, mut wide) = match prefix.kind() {
+        Prefix::VerbatimDisk(_) => (4, Vec::new()),
+        Prefix::VerbatimUNC(_, _) => (8, vec![b'\\' as u16; 2]),
+        // Volume GUID and device paths have no equivalent DOS/UNC spelling.
+        _ => return path.to_path_buf(),
+    };
+    wide.extend(path.as_os_str().encode_wide().skip(skip));
+    PathBuf::from(OsString::from_wide(&wide))
+}
+
+/// Removes a `\\?\` / `\\?\UNC\` prefix only when safe for Win32 DOS normalization.
+/// Preserves verbatim prefixes for paths >= 248 UTF-16 units or with trailing-dot/space segments
+/// so DOS normalization can never silently redirect an action to a different file or folder.
+pub(crate) fn strip_verbatim_for_shell(path: &Path) -> PathBuf {
+    let stripped = strip_verbatim(path);
+    if stripped.as_os_str().encode_wide().count() >= 248 {
+        return path.to_path_buf();
     }
+    for comp in stripped.components() {
+        if let Component::Normal(seg) = comp {
+            if matches!(
+                seg.encode_wide().last(),
+                Some(b) if b == u16::from(b'.') || b == u16::from(b' ')
+            ) {
+                return path.to_path_buf();
+            }
+        }
+    }
+    stripped
 }
 
 fn key_down(vkey: u16) -> bool {

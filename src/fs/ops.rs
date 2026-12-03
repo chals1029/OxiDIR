@@ -21,13 +21,13 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Shell::{
     FileOperation, IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl,
     IShellItem, SHCreateItemFromParsingName, COPYENGINE_E_USER_CANCELLED, COPYENGINE_S_DONT_PROCESS_CHILDREN,
-    COPYENGINE_S_NOT_HANDLED, FILEOPERATION_FLAGS,
+    COPYENGINE_S_NOT_HANDLED, COPYENGINE_S_USER_IGNORED, FILEOPERATION_FLAGS,
     FOFX_ADDUNDORECORD, FOFX_RECYCLEONDELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI,
     FOF_NOCONFIRMMKDIR, FOF_RENAMEONCOLLISION, FOF_SILENT, FOF_WANTNUKEWARNING, SIGDN, SIGDN_FILESYSPATH,
     SIGDN_PARENTRELATIVEPARSING, TSF_DELETE_RECYCLE_IF_POSSIBLE,
 };
 
-use super::ole_drag::strip_verbatim;
+use super::ole_drag::{strip_verbatim, strip_verbatim_for_shell};
 use super::undo::{current_filetime_u64, UndoEntry};
 
 /// Recycle Bin `$I` timestamps can trail our clock slightly; matches accept items deleted this
@@ -196,7 +196,8 @@ fn wide_str(s: &str) -> Vec<u16> {
 }
 
 fn shell_item(path: &Path) -> Result<IShellItem, String> {
-    let wide = wide_path(path);
+    let absolute = std::path::absolute(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let wide = wide_path(&strip_verbatim_for_shell(&absolute));
     // SAFETY: NUL-terminated path that outlives the call.
     unsafe { SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None::<&IBindCtx>) }
         .map_err(|e| format!("{}: {}", path.display(), e.message()))
@@ -215,12 +216,36 @@ fn item_name(item: &IShellItem, sigdn: SIGDN) -> Option<String> {
 /// Blocking `IFileOperation` move of `src` into `dest_dir` as `new_name`, never overwriting.
 /// The calling thread must already be in a COM STA.
 pub(crate) fn shell_move_blocking(src: &Path, dest_dir: &Path, new_name: &str) -> Result<(), String> {
+    shell_move_resolving_collision(src, dest_dir, new_name).map(|_| ())
+}
+
+/// Returns the actual destination reported by the shell, including any collision suffix.
+pub(crate) fn shell_move_resolving_collision(
+    src: &Path,
+    dest_dir: &Path,
+    new_name: &str,
+) -> Result<PathBuf, String> {
     let name = wide_str(new_name);
+    let state = Arc::new(Mutex::new(SinkState {
+        top_sources: top_level_keys(&[src.to_path_buf()]),
+        ..SinkState::default()
+    }));
+    let (events, _) = flume::unbounded();
+    let sink: IFileOperationProgressSink = ProgressSink {
+        op_id: 0,
+        op_label: String::new(),
+        total_items: 1,
+        cancel: Arc::new(AtomicBool::new(false)),
+        events,
+        state: state.clone(),
+    }
+    .into();
     // SAFETY: COM calls on the caller's STA; wide strings outlive each call.
     unsafe {
         let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL).map_err(|e| e.message())?;
         op.SetOperationFlags(FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_NOCONFIRMMKDIR | FOF_RENAMEONCOLLISION)
             .map_err(|e| e.message())?;
+        let cookie = op.Advise(&sink).map_err(|e| e.message())?;
         op.MoveItem(
             &shell_item(src)?,
             &shell_item(dest_dir)?,
@@ -228,12 +253,22 @@ pub(crate) fn shell_move_blocking(src: &Path, dest_dir: &Path, new_name: &str) -
             None::<&IFileOperationProgressSink>,
         )
         .map_err(|e| e.message())?;
-        op.PerformOperations().map_err(|e| e.message())?;
-        if op.GetAnyOperationsAborted().map(|b| b.as_bool()).unwrap_or(false) {
+        let performed = op.PerformOperations();
+        let _ = op.Unadvise(cookie);
+        performed.map_err(|e| e.message())?;
+        if op.GetAnyOperationsAborted().map_err(|e| e.message())?.as_bool() {
             return Err(format!("Moving {} was aborted", src.display()));
         }
     }
-    Ok(())
+    let state = lock(&state);
+    if let Some(error) = &state.first_error {
+        return Err(error.clone());
+    }
+    landed_moves(&state.moved)
+        .into_iter()
+        .next()
+        .map(|(_, destination)| destination)
+        .ok_or_else(|| format!("The shell did not complete the move of {}", src.display()))
 }
 
 /// Rejects empty names, reserved characters and `.`/`..`.
@@ -357,7 +392,10 @@ fn move_destination(
 fn landed_moves(moved: &[(PathBuf, PathBuf)]) -> Vec<(PathBuf, PathBuf)> {
     moved
         .iter()
-        .filter(|(src, dst)| std::fs::symlink_metadata(src).is_err() && std::fs::symlink_metadata(dst).is_ok())
+        .filter(|(src, dst)| {
+            std::fs::symlink_metadata(src).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                && std::fs::symlink_metadata(dst).is_ok()
+        })
         .cloned()
         .collect()
 }
@@ -412,12 +450,16 @@ impl ProgressSink {
         {
             let mut st = lock(&self.state);
             st.completed_items += 1;
-            if hr.is_err() && !is_cancel_hresult(hr) && st.first_error.is_none() {
+            if (hr.is_err() || hr == COPYENGINE_S_USER_IGNORED) && !is_cancel_hresult(hr) && st.first_error.is_none() {
                 let name = item
                     .as_ref()
                     .and_then(|i| item_name(i, SIGDN_PARENTRELATIVEPARSING))
                     .unwrap_or_default();
-                st.first_error = Some(format!("{name}: {}", windows_core::Error::from(hr).message()));
+                st.first_error = Some(if hr == COPYENGINE_S_USER_IGNORED {
+                    format!("The shell skipped {name}")
+                } else {
+                    format!("{name}: {}", windows_core::Error::from(hr).message())
+                });
             }
             if hr.is_ok() {
                 if let Some(path) = created
@@ -450,7 +492,10 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
         self.check_cancel()
     }
 
-    fn FinishOperations(&self, _hrresult: HRESULT) -> WinResult<()> {
+    fn FinishOperations(&self, hrresult: HRESULT) -> WinResult<()> {
+        if hrresult.is_err() && !is_cancel_hresult(hrresult) {
+            lock(&self.state).first_error.get_or_insert_with(|| windows_core::Error::from(hrresult).message());
+        }
         self.emit(true);
         Ok(())
     }
@@ -640,7 +685,7 @@ fn run_job(job: &Job, events: &flume::Sender<FileOpEvent>) -> FileOpEvent {
                 if let Err(msg) = validate_file_name(base_name) {
                     return error(msg);
                 }
-                (base, 1, parent_dir.clone(), None)
+                (base | FOF_RENAMEONCOLLISION, 1, parent_dir.clone(), None)
             }
             FileOpRequest::DeleteToRecycleBin { targets } => {
                 if targets.is_empty() {
@@ -698,7 +743,6 @@ fn run_job(job: &Job, events: &flume::Sender<FileOpEvent>) -> FileOpEvent {
                 }
                 FileOpRequest::CreateFolder { parent_dir, name } => {
                     let unique = unique_child_name(parent_dir, name.as_deref().unwrap_or("New folder"));
-                    created_path = Some(parent_dir.join(&unique));
                     let wide = wide_str(&unique);
                     op.NewItem(
                         &shell_item(parent_dir)?,
@@ -719,9 +763,8 @@ fn run_job(job: &Job, events: &flume::Sender<FileOpEvent>) -> FileOpEvent {
             started_filetime = current_filetime_u64().saturating_sub(RECYCLE_TIME_SLACK);
             let performed = op.PerformOperations();
             let _ = op.Unadvise(cookie);
-            let aborted = op.GetAnyOperationsAborted().map(|b| b.as_bool()).unwrap_or(false);
             match performed {
-                Ok(()) => Ok(aborted),
+                Ok(()) => op.GetAnyOperationsAborted().map(|b| b.as_bool()).map_err(|e| e.message()),
                 Err(e) if is_cancel_hresult(e.code()) => Ok(true),
                 Err(e) => Err(e.message()),
             }
@@ -742,9 +785,10 @@ fn run_job(job: &Job, events: &flume::Sender<FileOpEvent>) -> FileOpEvent {
         Ok(true) => FileOpEvent::Cancelled { op_id },
         Ok(false) => {
             if matches!(job.request, FileOpRequest::CreateFolder { .. }) {
-                if let Some(reported) = &st.created_path {
-                    created_path = Some(reported.clone());
-                }
+                let Some(reported) = &st.created_path else {
+                    return error("The shell did not create a folder".into());
+                };
+                created_path = Some(reported.clone());
             }
             let undo_entry = undo_entry_for(&job.request, &st, created_path.as_deref(), started_filetime);
             FileOpEvent::Complete {
@@ -815,9 +859,8 @@ pub(crate) fn shell_recycle_blocking(targets: &[PathBuf]) -> Result<(), String> 
             }
             let performed = op.PerformOperations();
             let _ = op.Unadvise(cookie);
-            let aborted = op.GetAnyOperationsAborted().map(|b| b.as_bool()).unwrap_or(false);
             match performed {
-                Ok(()) => Ok(aborted),
+                Ok(()) => op.GetAnyOperationsAborted().map(|b| b.as_bool()).map_err(|e| e.message()),
                 Err(e) if is_cancel_hresult(e.code()) => Ok(true),
                 Err(e) => Err(e.message()),
             }
@@ -904,13 +947,33 @@ mod tests {
     }
 
     #[test]
+    fn test_create_folder_reports_actual_path_for_verbatim_parent() {
+        let tmp = TempDir::new("ops_create");
+        let occupied = tmp.path().join("New folder");
+        std::fs::create_dir(&occupied).unwrap();
+        let request = FileOpRequest::CreateFolder {
+            parent_dir: crate::fs::to_extended_path(tmp.path()),
+            name: None,
+        };
+        let event = run(request);
+        let FileOpEvent::Complete { created_path: Some(path), .. } = event else {
+            panic!("{event:?}");
+        };
+        assert_eq!(path, tmp.path().join("New folder (2)"));
+        assert!(path.is_dir() && occupied.is_dir());
+    }
+
+    #[test]
     fn test_copy_nested_folder_records_only_top_level() {
         let tmp = TempDir::new("ops_copy_nested");
         let proj = make_project(&tmp.path().join("src"));
         let dest = tmp.path().join("dest");
         std::fs::create_dir_all(&dest).unwrap();
 
-        let entry = undo_entry(run(FileOpRequest::Copy { sources: vec![proj.clone()], dest_dir: dest.clone() }));
+        let entry = undo_entry(run(FileOpRequest::Copy {
+            sources: vec![crate::fs::to_extended_path(&proj)],
+            dest_dir: crate::fs::to_extended_path(&dest),
+        }));
         let UndoEntry::Copy { created, recycled_after_filetime: None } = entry else { panic!("{entry:?}") };
         assert_eq!(created.len(), 1, "only the top-level folder is recorded: {created:?}");
         assert_eq!(fold_path(&created[0]), fold_path(&dest.join("proj")));
@@ -989,5 +1052,17 @@ mod tests {
         let keys = top_level_keys(&[PathBuf::from(r"\\?\C:\Data\Proj\")]);
         assert!(keys.contains(&fold_path(Path::new(r"c:\data\PROJ"))));
         assert!(!keys.contains(&fold_path(Path::new(r"C:\Data\Proj\a.txt"))));
+    }
+
+    #[test]
+    fn test_strip_verbatim_binding_vs_comparison() {
+        assert_eq!(strip_verbatim_for_shell(Path::new(r"\\?\C:\Data\report.txt")), PathBuf::from(r"C:\Data\report.txt"));
+        assert_eq!(strip_verbatim_for_shell(Path::new(r"\\?\C:\Data\report.")), PathBuf::from(r"\\?\C:\Data\report."));
+        assert_eq!(strip_verbatim_for_shell(Path::new(r"\\?\C:\Data\report ")), PathBuf::from(r"\\?\C:\Data\report "));
+        assert_eq!(strip_verbatim_for_shell(Path::new(r"\\?\C:\dir \file.txt")), PathBuf::from(r"\\?\C:\dir \file.txt"));
+        let long_dos = format!(r"C:\{}\file.txt", "a".repeat(250));
+        let long_verbatim = format!(r"\\?\{long_dos}");
+        assert_eq!(strip_verbatim_for_shell(Path::new(&long_verbatim)), PathBuf::from(&long_verbatim));
+        assert_eq!(fold_path(Path::new(&long_dos)), fold_path(Path::new(&long_verbatim)));
     }
 }

@@ -13,7 +13,8 @@ use crate::config::ViewMode;
 use crate::ui::icons::{category_icon_color, category_icon_path, favorite_star_color};
 use crate::ui::titlebar::format_thousands;
 use crate::ui::{
-    ChalzFilesApp, ContextMenuState, DragPreviewView, DraggedFiles, PaneId, normalize_cmp_path,
+    ChalzFilesApp, ContextMenuState, DragPreviewView, DraggedFiles, PaneId, ShellMenuTarget,
+    normalize_cmp_path,
 };
 
 pub fn render_file_list(
@@ -382,7 +383,9 @@ pub fn render_file_list(
                                 this.set_active_pane(pane, cx);
                                 this.context_menu = None;
                                 this.sort_menu_open = false;
-                                window.focus(&this.focus_handle);
+                                if this.rename_state.is_none() {
+                                    window.focus(&this.focus_handle);
+                                }
                                 cx.notify();
                             }),
                         )
@@ -2308,6 +2311,13 @@ pub fn render_context_menu(
         .shadow_lg()
         .flex()
         .flex_col()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+            cx.stop_propagation();
+        })
         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
             this.context_menu = None;
             cx.notify();
@@ -2330,6 +2340,7 @@ pub fn render_context_menu(
         let path_extract_here = path.clone();
         let path_extract_folder = path.clone();
         let path_reveal = path.clone();
+        let path_show_more = path.clone();
         let path_props = path;
 
         let strip = div()
@@ -2622,9 +2633,17 @@ pub fn render_context_menu(
                 z,
                 t,
                 cx.listener(move |this, _, window, cx| {
+                    let mut paths = this.selected_paths_in_pane(pane);
+                    if !paths
+                        .iter()
+                        .any(|p| normalize_cmp_path(p) == normalize_cmp_path(&path_show_more))
+                    {
+                        paths = vec![path_show_more.clone()];
+                    }
                     this.open_shell_context_menu_for_pane(
                         pane,
-                        Some(menu_pos),
+                        ShellMenuTarget::ExplicitItems(paths),
+                        None,
                         window.modifiers().shift,
                         window,
                         cx,
@@ -2657,6 +2676,7 @@ pub fn render_context_menu(
         let star_col = favorite_star_color(current_pinned, icon_style, &t);
         let current_folder_pin = current_folder.clone();
         let current_folder_explorer = current_folder.clone();
+        let current_folder_show_more = current_folder.clone();
         let current_folder_props = current_folder;
 
         let strip = div()
@@ -2804,7 +2824,8 @@ pub fn render_context_menu(
                 cx.listener(move |this, _, window, cx| {
                     this.open_shell_context_menu_for_pane(
                         pane,
-                        Some(menu_pos),
+                        ShellMenuTarget::FolderBackground(current_folder_show_more.clone()),
+                        None,
                         window.modifiers().shift,
                         window,
                         cx,

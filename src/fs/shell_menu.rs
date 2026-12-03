@@ -8,24 +8,32 @@ use std::sync::Once;
 use std::time::{Duration, Instant};
 
 use windows::core::{w, Interface, PCSTR, PCWSTR};
-use windows::Win32::Foundation::{ERROR_CANCELLED, ERROR_SUCCESS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{
+    GetLastError, SetLastError, ERROR_CANCELLED, ERROR_SUCCESS, HINSTANCE, HWND, LPARAM, LRESULT,
+    POINT, WPARAM,
+};
 use windows::Win32::System::Com::IBindCtx;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{RegCloseKey, RegOpenKeyExW, HKEY, HKEY_CLASSES_ROOT, KEY_READ};
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     IContextMenu, IContextMenu2, IContextMenu3, IShellFolder, ILFindLastID, SHBindToObject, SHBindToParent,
-    SHCreateDefaultContextMenu, CMF_EXPLORE, CMF_EXTENDEDVERBS, CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFO,
+    SHCreateDefaultContextMenu, SHUnicodeToAnsi, CMF_EXPLORE, CMF_EXTENDEDVERBS, CMF_NORMAL, CMIC_MASK_PTINVOKE, CMINVOKECOMMANDINFO,
     CMINVOKECOMMANDINFOEX, DEFCONTEXTMENU, SEE_MASK_UNICODE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetForegroundWindow, GetWindowLongPtrW, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW, RegisterClassExW,
-    SetForegroundWindow, SetWindowLongPtrW, TrackPopupMenuEx, TranslateMessage, GWLP_USERDATA, HMENU, MSG, PM_REMOVE,
-    QS_ALLINPUT, SW_SHOWNORMAL, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR, WM_NULL, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+    GetForegroundWindow, GetMenuItemCount, GetSystemMetrics, GetWindowLongPtrW, GetWindowThreadProcessId,
+    IsWindow, MsgWaitForMultipleObjects, PeekMessageW, PostMessageW, RegisterClassExW,
+    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TrackPopupMenuEx, TranslateMessage,
+    GWLP_USERDATA, HMENU, MSG, PM_REMOVE, QS_ALLINPUT, SM_MENUDROPALIGNMENT, SW_SHOWNA,
+    SW_SHOWNORMAL, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TPM_TOPALIGN,
+    WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR, WM_NULL, WNDCLASSEXW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use super::ole_drag::{strip_verbatim, OleGuard, PidlVec};
+use super::ole_drag::{strip_verbatim_for_shell, OleGuard, PidlVec};
 
 #[derive(Debug, Clone)]
 pub enum ShellMenuRequest {
@@ -66,10 +74,13 @@ pub fn show_shell_context_menu_async(req: ShellMenuRequest) -> flume::Receiver<R
         let _ = tx.send(Ok(ShellMenuOutcome::Busy));
         return rx;
     }
+    // HWND is an opaque identifier, not a pointer to data owned by this thread.
+    let invoking_window = unsafe { GetForegroundWindow() }.0 as usize;
     let thread_tx = tx.clone();
     let spawned = std::thread::Builder::new().name("chalz-shell-menu".into()).spawn(move || {
         let _reset = OpenFlagReset;
-        let _ = thread_tx.send(run_shell_menu(&req));
+        let invoking_window = HWND(invoking_window as *mut _);
+        let _ = thread_tx.send(run_shell_menu(&req, invoking_window));
     });
     if let Err(e) = spawned {
         SHELL_MENU_OPEN.store(false, Ordering::Release);
@@ -78,13 +89,11 @@ pub fn show_shell_context_menu_async(req: ShellMenuRequest) -> flume::Receiver<R
     rx
 }
 
-fn run_shell_menu(req: &ShellMenuRequest) -> Result<ShellMenuOutcome, String> {
+fn run_shell_menu(req: &ShellMenuRequest, invoking_window: HWND) -> Result<ShellMenuOutcome, String> {
     let ole = OleGuard::init();
     if !ole.is_initialized() {
         return Err("OLE initialization failed on the context menu thread".into());
     }
-    // SAFETY: plain Win32 queries; the point is a valid stack local.
-    let prev_fg = unsafe { GetForegroundWindow() };
     let (x, y) = match req.screen_pos() {
         Some(pos) => pos,
         None => {
@@ -104,22 +113,79 @@ fn run_shell_menu(req: &ShellMenuRequest) -> Result<ShellMenuOutcome, String> {
         cm3: bound.menu.cast::<IContextMenu3>().ok(),
         cm2: bound.menu.cast::<IContextMenu2>().ok(),
     };
+    owner.activate(invoking_window)?;
     // SAFETY: `handlers` outlives the modal TrackPopupMenuEx loop and is unhooked right after it.
-    let cmd = unsafe {
+    let (cmd, menu_error, command_owner) = unsafe {
+        let align = if GetSystemMetrics(SM_MENUDROPALIGNMENT) == 0 {
+            TPM_LEFTALIGN
+        } else {
+            TPM_RIGHTALIGN
+        };
+        let flags = align | TPM_TOPALIGN | TPM_RETURNCMD | TPM_RIGHTBUTTON;
         SetWindowLongPtrW(owner.hwnd, GWLP_USERDATA, &handlers as *const MenuHandlers as isize);
-        let _ = SetForegroundWindow(owner.hwnd);
-        let cmd = TrackPopupMenuEx(popup.0, (TPM_RETURNCMD | TPM_RIGHTBUTTON).0, x, y, owner.hwnd, None).0;
+        SetLastError(ERROR_SUCCESS);
+        let cmd = TrackPopupMenuEx(popup.0, flags.0, x, y, owner.hwnd, None).0;
+        let menu_error = GetLastError();
         SetWindowLongPtrW(owner.hwnd, GWLP_USERDATA, 0);
         let _ = PostMessageW(Some(owner.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-        if !prev_fg.is_invalid() {
-            let _ = SetForegroundWindow(prev_fg);
-        }
-        cmd
+        let command_owner = if is_app_window(invoking_window) {
+            if GetForegroundWindow() == owner.hwnd {
+                let _ = SetForegroundWindow(invoking_window);
+            }
+            invoking_window
+        } else {
+            owner.hwnd
+        };
+        (cmd, menu_error, command_owner)
     };
-    if cmd < FIRST_CMD_ID as i32 {
+    if cmd == 0 {
+        if menu_error != ERROR_SUCCESS && menu_error != ERROR_CANCELLED {
+            return Err(format!(
+                "Could not display the context menu: {}",
+                windows_core::Error::from(windows_core::HRESULT::from_win32(menu_error.0)).message()
+            ));
+        }
         return Ok(ShellMenuOutcome::Cancelled);
     }
-    invoke_command(&bound, cmd as u32 - FIRST_CMD_ID, prev_fg, x, y)
+    let cmd = cmd as u32;
+    if !(FIRST_CMD_ID..=LAST_CMD_ID).contains(&cmd) {
+        return Err(format!("The context menu returned an invalid command ID ({cmd})"));
+    }
+    invoke_command(&bound, cmd - FIRST_CMD_ID, command_owner, x, y)
+}
+
+fn is_app_window(hwnd: HWND) -> bool {
+    let mut process_id = 0;
+    // SAFETY: process_id is a valid output pointer, and the Win32 queries accept stale handles.
+    unsafe {
+        IsWindow(Some(hwnd)).as_bool()
+            && GetWindowThreadProcessId(hwnd, Some(&mut process_id)) != 0
+            && process_id == GetCurrentProcessId()
+    }
+}
+
+struct ThreadInputAttach {
+    current: u32,
+    target: u32,
+}
+
+impl ThreadInputAttach {
+    fn try_attach(hwnd: HWND) -> Option<Self> {
+        // SAFETY: the caller created a window on this thread, so its input queue exists.
+        unsafe {
+            let current = GetCurrentThreadId();
+            let target = GetWindowThreadProcessId(hwnd, None);
+            (target != 0 && target != current && AttachThreadInput(current, target, true).as_bool())
+                .then(|| Self { current, target })
+        }
+    }
+}
+
+impl Drop for ThreadInputAttach {
+    fn drop(&mut self) {
+        // SAFETY: this guard is only constructed for a successfully attached pair.
+        let _ = unsafe { AttachThreadInput(self.current, self.target, false) };
+    }
 }
 
 impl ShellMenuRequest {
@@ -164,8 +230,7 @@ extern "system" fn owner_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
     }
 }
 
-/// Hidden zero-size top-level owner for the popup menu; destroyed (and the thread's queue
-/// drained) on drop.
+/// Zero-size top-level owner that can be activated without obscuring the app.
 struct OwnerWindow {
     hwnd: HWND,
 }
@@ -188,7 +253,7 @@ impl OwnerWindow {
                 RegisterClassExW(&class);
             });
             let hwnd = CreateWindowExW(
-                WS_EX_TOOLWINDOW,
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                 OWNER_CLASS,
                 w!(""),
                 WS_POPUP,
@@ -203,6 +268,31 @@ impl OwnerWindow {
             )
             .map_err(|e| format!("Could not create the context menu window: {}", e.message()))?;
             Ok(OwnerWindow { hwnd })
+        }
+    }
+
+    fn activate(&self, invoking_window: HWND) -> Result<(), String> {
+        // SAFETY: this HWND belongs to the current thread.
+        unsafe {
+            let foreground = GetForegroundWindow();
+            if !foreground.is_invalid() && !is_app_window(foreground) {
+                return Err("OxiDIR lost focus before the context menu could open".into());
+            }
+            let _ = ShowWindow(self.hwnd, SW_SHOWNA);
+            let _ = SetForegroundWindow(self.hwnd);
+            if GetForegroundWindow() != self.hwnd
+                && GetForegroundWindow() == invoking_window
+                && is_app_window(invoking_window)
+            {
+                if let Some(_attach) = ThreadInputAttach::try_attach(invoking_window) {
+                    let _ = SetForegroundWindow(self.hwnd);
+                }
+            }
+            if GetForegroundWindow() == self.hwnd {
+                Ok(())
+            } else {
+                Err("Windows did not activate the context menu window".into())
+            }
         }
     }
 }
@@ -268,12 +358,21 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 fn bind_context_menu(req: &ShellMenuRequest, owner: HWND) -> Result<BoundMenu, String> {
     match req {
         ShellMenuRequest::Items { paths, .. } => {
-            let clean: Vec<PathBuf> = paths.iter().map(|p| strip_verbatim(p)).collect();
+            let clean: Vec<PathBuf> = paths
+                .iter()
+                .map(|path| std::path::absolute(path).map(|p| strip_verbatim_for_shell(&p)))
+                .collect::<Result<_, _>>()
+                .map_err(|e| e.to_string())?;
             let first = clean.first().ok_or("No items selected")?;
-            let directory = first.parent().map(Path::to_path_buf).unwrap_or_default();
-            if clean.iter().any(|p| !p.parent().is_some_and(|parent| same_dir(parent, &directory))) {
-                return Err("The selected items must be in the same folder".into());
+            let parent = first.parent();
+            for path in &clean[1..] {
+                match (parent, path.parent()) {
+                    (Some(a), Some(b)) if same_dir(a, b) => {}
+                    (None, None) => {} // Drive roots are peers in the shell namespace.
+                    _ => return Err("The selected items must be in the same folder".into()),
+                }
             }
+            let directory = parent.unwrap_or(first).to_path_buf();
             let pidls = PidlVec::parse(&clean)?;
             // SAFETY: every PIDL is alive for the calls; child IDs point into those PIDLs and
             // GetUIObjectOf copies them.
@@ -285,7 +384,7 @@ fn bind_context_menu(req: &ShellMenuRequest, owner: HWND) -> Result<BoundMenu, S
             Ok(BoundMenu { menu, directory, _pidls: pidls })
         }
         ShellMenuRequest::FolderBackground { dir, .. } => {
-            let directory = strip_verbatim(dir);
+            let directory = strip_verbatim_for_shell(&std::path::absolute(dir).map_err(|e| e.to_string())?);
             let pidls = PidlVec::parse(std::slice::from_ref(&directory))?;
             // Without class keys the default menu has no verb sources for an empty selection.
             let background_key = RegKey::open_classes_root(w!("Directory\\Background"));
@@ -319,6 +418,10 @@ fn populate_menu(menu: &IContextMenu, hmenu: HMENU, extended_verbs: bool) -> Res
     if hr.is_err() {
         return Err(windows_core::Error::from(hr).message());
     }
+    // SAFETY: the popup handle is still owned by the caller.
+    if unsafe { GetMenuItemCount(Some(hmenu)) } <= 0 {
+        return Err("Windows returned an empty context menu".into());
+    }
     Ok(())
 }
 
@@ -350,18 +453,16 @@ fn pump_messages_for(duration: Duration) {
 
 fn invoke_command(bound: &BoundMenu, offset: u32, owner: HWND, x: i32, y: i32) -> Result<ShellMenuOutcome, String> {
     let dir_wide: Vec<u16> = bound.directory.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    let dir_ansi: Option<Vec<u8>> = bound
-        .directory
-        .to_str()
-        .filter(|s| s.is_ascii())
-        .map(|s| s.bytes().chain(std::iter::once(0)).collect());
+    let mut dir_ansi = vec![0; dir_wide.len() * 4];
+    // SAFETY: the source is NUL-terminated and the destination has room for the system code page.
+    let ansi_ok = unsafe { SHUnicodeToAnsi(PCWSTR(dir_wide.as_ptr()), &mut dir_ansi) } > 0;
     let info = CMINVOKECOMMANDINFOEX {
         cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
         fMask: SEE_MASK_UNICODE | CMIC_MASK_PTINVOKE,
         hwnd: owner,
         lpVerb: PCSTR(offset as usize as *const u8),
         lpVerbW: PCWSTR(offset as usize as *const u16),
-        lpDirectory: dir_ansi.as_ref().map_or(PCSTR::null(), |a| PCSTR(a.as_ptr())),
+        lpDirectory: if ansi_ok { PCSTR(dir_ansi.as_ptr()) } else { PCSTR::null() },
         lpDirectoryW: PCWSTR(dir_wide.as_ptr()),
         nShow: SW_SHOWNORMAL.0,
         ptInvoke: POINT { x, y },
@@ -384,7 +485,6 @@ fn invoke_command(bound: &BoundMenu, offset: u32, owner: HWND, x: i32, y: i32) -
 mod tests {
     use super::*;
     use crate::fs::bench::TempDir;
-    use windows::Win32::UI::WindowsAndMessaging::GetMenuItemCount;
 
     fn menu_item_count(req: &ShellMenuRequest, owner: HWND) -> i32 {
         let bound = bind_context_menu(req, owner).unwrap_or_else(|e| panic!("bind {req:?}: {e}"));
@@ -403,30 +503,51 @@ mod tests {
         std::fs::write(&b, "b").unwrap();
         let dir = tmp.path().to_path_buf();
 
-        let counts = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("chalz-shell-menu-test".into())
             .spawn(move || {
                 let ole = OleGuard::init();
                 assert!(ole.is_initialized());
                 let owner = OwnerWindow::create(0, 0).unwrap();
-                let items = ShellMenuRequest::Items {
-                    paths: vec![PathBuf::from(format!(r"\\?\{}", a.display())), b],
-                    screen_pos: Some((0, 0)),
-                    extended_verbs: true,
-                };
-                let background = ShellMenuRequest::FolderBackground { dir, screen_pos: None, extended_verbs: false };
                 let mixed = ShellMenuRequest::Items {
                     paths: vec![a.clone(), std::env::temp_dir()],
                     screen_pos: None,
                     extended_verbs: false,
                 };
                 assert!(bind_context_menu(&mixed, owner.hwnd).is_err(), "items from different folders are rejected");
-                (menu_item_count(&items, owner.hwnd), menu_item_count(&background, owner.hwnd))
+
+                for paths in [vec![a.clone()], vec![dir.clone()], vec![a.canonicalize().unwrap(), b]] {
+                    let req = ShellMenuRequest::Items { paths, screen_pos: None, extended_verbs: true };
+                    assert!(menu_item_count(&req, owner.hwnd) > 0, "{req:?}");
+                }
+                let req = ShellMenuRequest::FolderBackground { dir, screen_pos: None, extended_verbs: false };
+                assert!(menu_item_count(&req, owner.hwnd) > 0, "{req:?}");
             })
             .unwrap()
             .join()
             .unwrap();
-        assert!(counts.0 > 0, "item menu is empty");
-        assert!(counts.1 > 0, "background menu is empty");
+    }
+
+    #[test]
+    fn test_drive_root_item_and_background_menus() {
+        let ole = OleGuard::init();
+        assert!(ole.is_initialized());
+        let owner = OwnerWindow::create(0, 0).unwrap();
+        let current_dir = std::env::current_dir().unwrap();
+        let current_root = current_dir.ancestors().last().unwrap();
+        for root in [current_root, Path::new(r"C:\")]
+            .into_iter()
+            .filter(|p| p.is_dir())
+        {
+            let dir = super::super::to_extended_path(root);
+            let item = ShellMenuRequest::Items {
+                paths: vec![dir.clone()],
+                screen_pos: None,
+                extended_verbs: false,
+            };
+            let background = ShellMenuRequest::FolderBackground { dir, screen_pos: None, extended_verbs: false };
+            assert!(menu_item_count(&item, owner.hwnd) > 0, "{item:?}");
+            assert!(menu_item_count(&background, owner.hwnd) > 0, "{background:?}");
+        }
     }
 }

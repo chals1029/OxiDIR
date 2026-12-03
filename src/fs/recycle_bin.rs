@@ -8,10 +8,13 @@ use compact_str::CompactString;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{ERROR_NOT_SAME_DEVICE, E_UNEXPECTED};
 use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
-use windows::Win32::UI::Shell::{SHEmptyRecycleBinW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND};
+use windows::Win32::UI::Shell::{
+    SHEmptyRecycleBinW, SHQueryRecycleBinW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND,
+    SHQUERYRBINFO,
+};
 
 use super::batch_rename::move_no_replace;
-use super::ops::shell_move_blocking;
+use super::ops::shell_move_resolving_collision;
 use super::{
     extension_info, extension_of, format_filetime_local, format_size, intern_extension, ComApartment, IconCategory,
 };
@@ -229,8 +232,7 @@ pub(crate) fn restore_one(item: &RecycleItem, com: &mut Option<ComApartment>) ->
                 }
                 com.get_or_insert_with(ComApartment::sta);
                 let name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                shell_move_blocking(&item.data_path, parent, &name)?;
-                restored = Some(dest);
+                restored = Some(shell_move_resolving_collision(&item.data_path, parent, &name)?);
                 break;
             }
             // Moving onto an existing folder can surface as access-denied rather than
@@ -290,12 +292,21 @@ pub fn empty_recycle_bin_async() -> flume::Receiver<Result<(), String>> {
             };
             let _ = tx.send(match result {
                 Ok(()) => Ok(()),
-                Err(e) if e.code() == E_UNEXPECTED => Ok(()),
+                Err(e) if e.code() == E_UNEXPECTED && recycle_bin_is_empty() => Ok(()),
                 Err(e) => Err(format!("Could not empty the Recycle Bin: {}", e.message())),
             });
         })
         .expect("failed to spawn empty recycle bin thread");
     rx
+}
+
+fn recycle_bin_is_empty() -> bool {
+    let mut info = SHQUERYRBINFO {
+        cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: null root queries all drives, and info is sized for the API.
+    unsafe { SHQueryRecycleBinW(PCWSTR::null(), &mut info) }.is_ok() && info.i64NumItems == 0
 }
 
 #[cfg(test)]

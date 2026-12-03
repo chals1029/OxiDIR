@@ -763,12 +763,16 @@ pub fn render_quick_look_modal(
         .items_center()
         .justify_center()
         .bg(backdrop_color(&t))
+        .occlude()
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _, window, cx| {
                 this.close_quick_look(Some(window), cx);
             }),
         )
+        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+            cx.stop_propagation();
+        })
         .child(
             div()
                 .id("ql-card")
@@ -783,6 +787,9 @@ pub fn render_quick_look_modal(
                 .border_color(t.glass_rim)
                 .shadow(t.glass_shadow())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_mouse_down(MouseButton::Right, |_, _, cx| {
                     cx.stop_propagation();
                 })
                 // Header
@@ -1106,12 +1113,16 @@ pub fn render_command_palette_modal(
         .items_center()
         .pt(px((64.0 * z).round()))
         .bg(backdrop_color(&t))
+        .occlude()
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _, window, cx| {
                 this.close_command_palette(Some(window), cx);
             }),
         )
+        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+            cx.stop_propagation();
+        })
         .child(
             div()
                 .id("palette-card")
@@ -1125,6 +1136,9 @@ pub fn render_command_palette_modal(
                 .border_color(t.glass_rim)
                 .shadow(t.glass_shadow())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_mouse_down(MouseButton::Right, |_, _, cx| {
                     cx.stop_propagation();
                 })
                 // Search / command input bar
@@ -1478,12 +1492,16 @@ pub fn render_batch_rename_modal(
         .items_center()
         .justify_center()
         .bg(backdrop_color(&t))
+        .occlude()
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _, window, cx| {
                 this.close_batch_rename(Some(window), cx);
             }),
         )
+        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+            cx.stop_propagation();
+        })
         .child(
             div()
                 .id("batch-rename-card")
@@ -1498,6 +1516,9 @@ pub fn render_batch_rename_modal(
                 .border_color(t.glass_rim)
                 .shadow(t.glass_shadow())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_mouse_down(MouseButton::Right, |_, _, cx| {
                     cx.stop_propagation();
                 })
                 // Header
@@ -1983,12 +2004,16 @@ pub fn render_duplicate_finder_modal(
         .items_center()
         .justify_center()
         .bg(backdrop_color(&t))
+        .occlude()
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(|this, _, window, cx| {
                 this.close_duplicate_finder(Some(window), cx);
             }),
         )
+        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+            cx.stop_propagation();
+        })
         .child(
             div()
                 .id("dup-card")
@@ -2003,6 +2028,9 @@ pub fn render_duplicate_finder_modal(
                 .border_color(t.glass_rim)
                 .shadow(t.glass_shadow())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_mouse_down(MouseButton::Right, |_, _, cx| {
                     cx.stop_propagation();
                 })
                 // Header

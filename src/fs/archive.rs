@@ -225,6 +225,9 @@ fn plan_sources(sources: &[PathBuf], skip_keys: &[String], cancel: &AtomicBool) 
     let mut items = Vec::new();
     let mut top_names: HashSet<String> = HashSet::new();
     for src in sources {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED_MESSAGE.into());
+        }
         let meta = std::fs::symlink_metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
         if is_reparse(&meta) || skipped(src) {
             continue;
@@ -253,13 +256,13 @@ fn plan_sources(sources: &[PathBuf], skip_keys: &[String], cancel: &AtomicBool) 
             }
             let mut children: Vec<_> = std::fs::read_dir(&dir)
                 .map_err(|e| format!("{}: {e}", dir.display()))?
-                .filter_map(Result::ok)
-                .collect();
+                .collect::<Result<_, _>>()
+                .map_err(|e| format!("{}: {e}", dir.display()))?;
             children.sort_by_key(|c| c.file_name());
             let mut subdirs = Vec::new();
             for child in children {
-                let Ok(meta) = child.metadata() else { continue };
                 let path = child.path();
+                let meta = child.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
                 if is_reparse(&meta) || skipped(&path) {
                     continue;
                 }
@@ -310,6 +313,9 @@ pub fn compress_to_zip_sync(
     ));
     let skip_keys = [normalize_cache_key(dest_zip), normalize_cache_key(&temp)];
     let items = plan_sources(sources, &skip_keys, cancel)?;
+    if items.is_empty() {
+        return Err("No files or folders could be added to the ZIP archive".into());
+    }
 
     let file = File::create_new(&temp).map_err(|e| format!("{}: {e}", temp.display()))?;
     let result = write_zip(file, &items, cancel, &mut on_progress)
@@ -454,15 +460,29 @@ pub fn extract_zip_sync(
         plan.push(ExtractItem { index, components, is_dir: file.is_dir(), size: file.size() });
     }
 
-    let created_dest = match std::fs::symlink_metadata(dest_dir) {
-        Ok(meta) if is_reparse(&meta) => return Err(format!("Refusing to extract into link {}", dest_dir.display())),
-        Ok(meta) if meta.is_dir() => false,
-        Ok(_) => return Err(format!("{} is not a folder", dest_dir.display())),
-        Err(_) => {
-            std::fs::create_dir_all(dest_dir).map_err(|e| format!("{}: {e}", dest_dir.display()))?;
-            true
+    let mut created_dest = false;
+    let dest_meta = match std::fs::symlink_metadata(dest_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = dest_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+            }
+            // Claim the final directory atomically so cancellation only removes our own directory.
+            match std::fs::create_dir(dest_dir) {
+                Ok(()) => created_dest = true,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("{}: {e}", dest_dir.display())),
+            }
+            std::fs::symlink_metadata(dest_dir)
         }
+        meta => meta,
     };
+    let dest_meta = dest_meta.map_err(|e| format!("{}: {e}", dest_dir.display()))?;
+    if is_reparse(&dest_meta) {
+        return Err(format!("Refusing to extract into link {}", dest_dir.display()));
+    }
+    if !dest_meta.is_dir() {
+        return Err(format!("{} is not a folder", dest_dir.display()));
+    }
     let result = extract_planned(&mut archive, &plan, dest_dir, cancel, &mut on_progress);
     if result.is_err() && created_dest {
         let _ = std::fs::remove_dir_all(dest_dir);
@@ -623,8 +643,10 @@ mod tests {
         assert_eq!(dest, tmp.path().join("project.zip"));
         let cancel = AtomicBool::new(false);
         let mut progress_calls = 0;
-        let out = compress_to_zip_sync(&[src.clone(), loose.clone()], &dest, &cancel, |_, _, _, _, _| progress_calls += 1).unwrap();
-        assert_eq!(out, dest);
+        let extended_dest = crate::fs::to_extended_path(&dest);
+        let extended_src = crate::fs::to_extended_path(&src);
+        let out = compress_to_zip_sync(&[extended_src, loose], &extended_dest, &cancel, |_, _, _, _, _| progress_calls += 1).unwrap();
+        assert_eq!(out, extended_dest);
         assert!(progress_calls > 0);
         assert_eq!(unique_zip_dest(tmp.path(), &[src.clone()]), tmp.path().join("project (2).zip"));
 
@@ -643,7 +665,7 @@ mod tests {
 
         let target = unique_extract_subfolder(tmp.path(), &dest);
         assert_eq!(target, tmp.path().join("project (2)"));
-        extract_zip_sync(&dest, &target, &cancel, no_progress).unwrap();
+        extract_zip_sync(&extended_dest, &crate::fs::to_extended_path(&target), &cancel, no_progress).unwrap();
         assert_eq!(std::fs::read(target.join("project").join("readme.txt")).unwrap(), b"hello zip");
         assert_eq!(std::fs::read(target.join("project").join("nested").join("deep").join("data.bin")).unwrap(), big);
         assert!(target.join("project").join("empty").is_dir());
