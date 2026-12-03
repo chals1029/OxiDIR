@@ -1,9 +1,3 @@
-export type WorkloadProfileId =
-  | '100k-scan'
-  | 'warm-switch'
-  | 'idle-memory'
-  | 'binary-footprint';
-
 export type OxiThemeId = 'obsidian' | 'midnight' | 'pure-black' | 'frosted-light';
 
 export const OXIDIR_META = {
@@ -24,229 +18,214 @@ export const OXIDIR_META = {
   licenseHref: 'https://github.com/chals1029/OxiDIR/blob/main/LICENSE',
 } as const;
 
-export interface VerifiedMetricLane {
-  id: WorkloadProfileId;
+export interface SpeedKpi {
+  id: string;
+  value: string;
   label: string;
-  tag: string;
+  sublabel: string;
+  highlightEmerald?: boolean;
+}
+
+export const SPEED_KPIS: readonly SpeedKpi[] = [
+  {
+    id: 'ntfs-scan',
+    value: '116.88 ms',
+    label: '100k NTFS scan',
+    sublabel: 'FindFirstFileExW sync benchmark',
+  },
+  {
+    id: 'warm-switch',
+    value: '0 ms',
+    label: 'Warm folder switch',
+    sublabel: '16-folder DirCache LRU',
+    highlightEmerald: true,
+  },
+  {
+    id: 'idle-ram',
+    value: '36.29 MiB',
+    label: 'Idle private RAM',
+    sublabel: '1 process · 0 child procs',
+  },
+  {
+    id: 'portable-exe',
+    value: '8.71 MiB',
+    label: 'Single portable EXE',
+    sublabel: '9,135,104 B · no Electron/.NET',
+  },
+] as const;
+
+export interface MemoryAxisRow {
+  id: string;
+  name: string;
+  badge: 'Measured' | 'Architectural';
   valueLabel: string;
-  detailNote: string;
-  barPct: number;
-  tone: 'emerald' | 'ice' | 'cyan';
+  startPct: number;
+  widthPct: number;
+  barColor: string;
+  isMeasured: boolean;
 }
 
-export const VERIFIED_METRIC_LANES: readonly VerifiedMetricLane[] = [
+export const MEMORY_AXIS_ROWS: readonly MemoryAxisRow[] = [
   {
-    id: 'warm-switch',
-    label: 'Warm Folder Switch',
-    tag: 'DirCache 16-folder LRU',
-    valueLabel: '0 ms',
-    detailNote: 'Instant navigation from cached directory snapshots without re-enumerating',
-    barPct: 2,
-    tone: 'emerald',
+    id: 'oxidir',
+    name: 'OxiDIR',
+    badge: 'Measured',
+    valueLabel: '36.29 MiB',
+    startPct: 0,
+    widthPct: 10.4,
+    barColor: '#7CE4FF',
+    isMeasured: true,
   },
   {
-    id: 'binary-footprint',
-    label: 'Executable Binary',
-    tag: 'Measured v0.1.0-beta',
-    valueLabel: '8.71 MiB (9,135,104 B)',
-    detailNote: '1 portable Windows x64 executable — no Electron, WebView2, or .NET',
-    barPct: 14,
-    tone: 'ice',
+    id: 'winui',
+    name: 'WinUI 3 / .NET',
+    badge: 'Architectural',
+    valueLabel: '~80–150+ MiB',
+    startPct: 23,
+    widthPct: 20,
+    barColor: '#3A4352',
+    isMeasured: false,
   },
   {
-    id: 'idle-memory',
-    label: 'Idle Private Memory',
-    tag: 'PrivateMemorySize64 · 1 process',
-    valueLabel: '36.29 MiB · 0 child procs',
-    detailNote: 'Single native GPUI window process vs ~80–150+ MB WinUI 3 or ~180–350+ MB Electron',
-    barPct: 24,
-    tone: 'cyan',
-  },
-  {
-    id: '100k-scan',
-    label: '100k NTFS Folder Scan',
-    tag: 'bench_win32_scan_100k_real_fs',
-    valueLabel: '116.88 ms',
-    detailNote: 'FindFirstFileExW (FindExInfoBasic + LARGE_FETCH); runs off-thread in the UI',
-    barPct: 38,
-    tone: 'ice',
+    id: 'electron',
+    name: 'Electron / WebView2',
+    badge: 'Architectural',
+    valueLabel: '~180–350+ MiB',
+    startPct: 51,
+    widthPct: 49,
+    barColor: '#272D38',
+    isMeasured: false,
   },
 ] as const;
 
-export interface WorkloadProfile {
-  id: WorkloadProfileId;
-  shortLabel: string;
-  headlineMetricLabel: string;
-  headlineMetric: string;
-  mechanismLabel: string;
-  mechanism: string;
-  threadModelLabel: string;
-  threadModel: string;
-  referenceNoteLabel: string;
-  referenceNote: string;
-  summary: string;
-}
-
-export const WORKLOAD_PROFILES: readonly WorkloadProfile[] = [
-  {
-    id: '100k-scan',
-    shortLabel: '100k NTFS Scan',
-    headlineMetricLabel: '100k NTFS Scan',
-    headlineMetric: '116.88 ms',
-    mechanismLabel: 'Win32 Primitive',
-    mechanism: 'FindFirstFileExW + LARGE_FETCH',
-    threadModelLabel: 'UI Thread Blocking',
-    threadModel: '0 ms (off-thread worker)',
-    referenceNoteLabel: 'Parallel Sort (>20k)',
-    referenceNote: 'std::thread::scope merge-sort',
-    summary:
-      'Synchronous FindFirstFileExW benchmark (FindExInfoBasic + FIND_FIRST_EX_LARGE_FETCH) scans 100,000 real NTFS entries in 116.88 ms; in the app, scans run on background workers with generation cancellation and parallel-sort >20,000 items via std::thread::scope.',
-  },
-  {
-    id: 'warm-switch',
-    shortLabel: 'Warm Folder Switch',
-    headlineMetricLabel: 'Warm Switch Latency',
-    headlineMetric: '0 ms',
-    mechanismLabel: 'Cache Strategy',
-    mechanism: 'DirCache 16-folder LRU',
-    threadModelLabel: 'Live Drift Sync',
-    threadModel: 'ReadDirectoryChangesW (250 ms)',
-    referenceNoteLabel: 'List Virtualization',
-    referenceNote: 'GPUI uniform_list',
-    summary:
-      'Recently visited directories serve instantaneously at 0 ms from a 16-folder DirCache LRU while ReadDirectoryChangesW watches active folders with 250 ms debouncing.',
-  },
-  {
-    id: 'idle-memory',
-    shortLabel: 'Idle Memory',
-    headlineMetricLabel: 'Idle Private Memory',
-    headlineMetric: '36.29 MiB',
-    mechanismLabel: 'Child Processes',
-    mechanism: '0 child processes',
-    threadModelLabel: 'WinUI 3 / Managed Ref',
-    threadModel: '~80–150+ MB typical',
-    referenceNoteLabel: 'Electron / WebView2 Ref',
-    referenceNote: '~180–350+ MB typical',
-    summary:
-      'Measured via Get-Process PrivateMemorySize64 on Windows 11 x64: 1 process at 36.29 MiB with 0 helper subprocesses and automatic idle GPU texture trimming.',
-  },
-  {
-    id: 'binary-footprint',
-    shortLabel: 'Binary Footprint',
-    headlineMetricLabel: 'Portable EXE Size',
-    headlineMetric: '8.71 MiB',
-    mechanismLabel: 'Exact Byte Count',
-    mechanism: '9,135,104 bytes',
-    threadModelLabel: 'Bundled Runtimes',
-    threadModel: 'No Electron, WebView2, or .NET',
-    referenceNoteLabel: 'Distribution',
-    referenceNote: '1 portable OxiDIR.exe',
-    summary:
-      'Compiled with pure Rust, Zed GPUI 0.2.2, and direct Win32 bindings (windows 0.61) into a single standalone 8.71 MiB executable with reproducible path-stripped release builds.',
-  },
-] as const;
-
-export interface ArchitectureMatrixRow {
+export interface ArchitectureDiffRow {
   area: string;
   oxidir: string;
   winui: string;
   electron: string;
 }
 
-export const ARCHITECTURE_MATRIX_ROWS: readonly ArchitectureMatrixRow[] = [
+export const ARCHITECTURE_DIFF_ROWS: readonly ArchitectureDiffRow[] = [
   {
-    area: 'Executable Binary',
-    oxidir: '8.71 MiB (9,135,104 B, 1 portable EXE)',
-    winui: 'App + Windows App SDK / .NET runtime',
-    electron: 'App + bundled Chromium / WebView2 + Node.js',
+    area: 'Runtime',
+    oxidir: '8.71 MiB Rust + GPUI 0.2.2; no Electron, WebView2, or .NET',
+    winui: 'Windows App SDK / .NET runtime',
+    electron: 'Bundled Chromium / WebView2 + Node.js',
   },
   {
-    area: 'Idle Private Memory',
-    oxidir: '36.29 MiB (PrivateMemorySize64, 1 process)',
-    winui: 'Managed CLR + XAML visual tree (~80–150+ MB typical)',
-    electron: 'Multi-process Chromium (~180–350+ MB typical)',
-  },
-  {
-    area: 'Child Processes',
-    oxidir: '0 during normal browsing',
+    area: 'Processes',
+    oxidir: '1 process · 0 child processes',
     winui: 'App host + shell / runtime helpers',
-    electron: 'Browser + GPU + renderer helper processes',
+    electron: 'Browser + GPU + renderer subprocesses',
   },
   {
-    area: '100k NTFS Folder Scan',
-    oxidir: '116.88 ms (FindFirstFileExW; off-thread in UI)',
+    area: '100k Scan',
+    oxidir: '116.88 ms sync benchmark; off-thread in UI',
     winui: 'Synchronous or marshaled shell enumeration',
     electron: 'IPC bridge + JS object serialization',
   },
   {
-    area: 'Warm Folder Switch',
-    oxidir: '0 ms (DirCache 16-folder LRU)',
-    winui: 'Re-queried UI collection bindings',
-    electron: 'DOM re-render + state reconciliation',
-  },
-  {
-    area: 'List Rendering',
-    oxidir: 'Virtualized GPU uniform_list + idle texture trim',
+    area: 'List Render',
+    oxidir: 'Virtualized GPUI uniform_list + idle GPU trim',
     winui: 'Retained XAML virtualization',
     electron: 'HTML/CSS layout + DOM recycling',
   },
 ] as const;
 
-export interface PipelineStage {
+export interface ThreadMapNode {
   id: string;
-  step: string;
+  lane: 'main' | 'worker';
+  laneBadge: string;
   title: string;
-  shortTag: string;
-  modulePath: string;
-  shortDesc: string;
-  detail: string;
-  chips: readonly [string, string, string];
+  shortModules: string;
+  summary: string;
+  description: string;
+  sourceModules: readonly string[];
+  primitives: readonly string[];
+  guarantee: string;
 }
 
-export const PIPELINE_STAGES: readonly PipelineStage[] = [
+export const THREAD_MAP_NODES: readonly ThreadMapNode[] = [
   {
-    id: 'scan',
-    step: '01',
-    title: 'Win32 Off-Thread Scan',
-    shortTag: 'FindFirstFileExW',
-    modulePath: 'src/fs/scanner.rs',
-    shortDesc: 'Large-fetch directory enumeration on worker threads with cancellation.',
-    detail:
-      'Enumerates directories using FindFirstFileExW (FindExInfoBasic + FIND_FIRST_EX_LARGE_FETCH) off the GPUI thread. Generation counters (AtomicU64 / AtomicBool) cancel stale directory reads immediately when you navigate away.',
-    chips: ['FindFirstFileExW', 'FIND_FIRST_EX_LARGE_FETCH', 'Generation cancellation'],
+    id: 'gpui-ui',
+    lane: 'main',
+    laneBadge: 'Main Thread · UI',
+    title: 'Zed GPUI 0.2.2 UI',
+    shortModules: 'src/ui/',
+    summary:
+      'Virtualized uniform_list, dual-pane state, 4 live themes, instant 0 ms DirCache reads.',
+    description:
+      'Drives dual-pane split view, multi-tab navigation, Quick Look, Command Palette, and live themes at 60+ fps. Never performs blocking Win32 filesystem I/O, COM calls, or image decoding on the render loop.',
+    sourceModules: [
+      'src/main.rs',
+      'src/ui/mod.rs',
+      'src/ui/file_list.rs',
+      'src/ui/theme.rs',
+    ],
+    primitives: ['GPUI uniform_list', '0 ms DirCache read', '4 live themes & fonts'],
+    guarantee:
+      'Every frame stays responsive under 100,000+ file directories because zero disk enumeration or COM work executes on the GPUI main thread.',
   },
   {
-    id: 'cache',
-    step: '02',
-    title: 'Cache & Parallel Sort',
-    shortTag: 'DirCache + thread::scope',
-    modulePath: 'src/fs/cache.rs · src/fs/filter.rs · src/fs/watcher.rs',
-    shortDesc: '0 ms 16-folder LRU cache, parallel natural sort >20k, and 250 ms watch.',
-    detail:
-      'Warm folder switches hit the 16-folder DirCache in 0 ms. Folders above 20,000 items automatically switch to zero-dependency std::thread::scope parallel natural merge-sort while ReadDirectoryChangesW debounces live changes at 250 ms.',
-    chips: ['0 ms 16-folder DirCache', 'std::thread::scope (>20k)', 'ReadDirectoryChangesW 250ms'],
+    id: 'win32-scanner',
+    lane: 'worker',
+    laneBadge: 'Background Worker · GPUI-free',
+    title: 'Win32 Scanner',
+    shortModules: 'scanner.rs',
+    summary: 'FindFirstFileExW large-fetch + generation cancel',
+    description:
+      'Enumerates NTFS directories on background threads using FindFirstFileExW with FindExInfoBasic and FIND_FIRST_EX_LARGE_FETCH, skipping unused short 8.3 names and metadata overhead.',
+    sourceModules: ['src/fs/scanner.rs', 'src/fs/drives.rs', 'src/fs/search.rs'],
+    primitives: ['FindFirstFileExW', 'FindExInfoBasic', 'FIND_FIRST_EX_LARGE_FETCH'],
+    guarantee:
+      'AtomicU64 / AtomicBool generation counters abort stale folder reads immediately when you switch tabs or folders mid-scan.',
   },
   {
-    id: 'sta-ops',
-    step: '03',
-    title: 'Isolated COM STA Ops',
-    shortTag: 'IFileOperation + $I/$R',
-    modulePath: 'src/fs/ops.rs · recycle_bin.rs · ole_drag.rs · shell_menu.rs',
-    shortDesc: 'Dedicated COM STA worker for file ops, Recycle Bin, drag-out, and shell menus.',
-    detail:
-      'Isolates IFileOperation copy/move/rename/delete jobs, native $I/$R Recycle Bin restore, deferred CF_HDROP DoDragDrop drag-out to Explorer/Chrome/VS Code, and Shift+F10 IContextMenu shell menus onto dedicated COM STA workers.',
-    chips: ['IFileOperation (FOF_ALLOWUNDO)', '$I/$R Recycle Bin restore', 'CF_HDROP + Shift+F10'],
+    id: 'cache-sort-watch',
+    lane: 'worker',
+    laneBadge: 'Background Worker · GPUI-free',
+    title: 'Cache · Sort · Watch',
+    shortModules: 'cache.rs, filter.rs, watcher.rs',
+    summary: '16-folder LRU, parallel sort >20k, 250 ms watch',
+    description:
+      'Serves recently visited folders at 0 ms from a 16-folder DirCache LRU, switches to zero-dependency std::thread::scope parallel natural merge-sort above 20,000 items, and coalesces live changes.',
+    sourceModules: ['src/fs/cache.rs', 'src/fs/filter.rs', 'src/fs/watcher.rs'],
+    primitives: ['16-folder DirCache LRU', 'std::thread::scope (>20k)', 'ReadDirectoryChangesW'],
+    guarantee:
+      'ReadDirectoryChangesW debounces bursty filesystem writes over a 250 ms window so live build outputs never flood the UI with redundant refreshes.',
   },
   {
-    id: 'gpui-render',
-    step: '04',
-    title: 'Zed GPUI 0.2.2 Render',
-    shortTag: 'uniform_list + thumbs',
-    modulePath: 'src/ui/ · src/fs/thumbs.rs',
-    shortDesc: 'Virtualized GPU list/grid with async thumbnails and idle texture trimming.',
-    detail:
-      'Renders only visible rows through Zed GPUI 0.2.2 virtualized uniform_list and grid views. Off-thread IShellItemImageFactory extracts image/video thumbnails asynchronously and trims idle GPU textures automatically.',
-    chips: ['GPUI uniform_list', 'IShellItemImageFactory STA', 'Idle GPU texture trim'],
+    id: 'com-sta-ops',
+    lane: 'worker',
+    laneBadge: 'Background Worker · GPUI-free',
+    title: 'COM STA Shell Ops',
+    shortModules: 'ops.rs, recycle_bin.rs, ole_drag.rs, shell_menu.rs',
+    summary: 'IFileOperation, $I/$R Bin, drag-out, Shift+F10',
+    description:
+      'Executes Windows shell operations on isolated COM STA threads—covering progress-tracked IFileOperation jobs, native $I/$R Recycle Bin restore, deferred CF_HDROP drag-out, and Shift+F10 context menus.',
+    sourceModules: [
+      'src/fs/ops.rs',
+      'src/fs/recycle_bin.rs',
+      'src/fs/ole_drag.rs',
+      'src/fs/shell_menu.rs',
+    ],
+    primitives: ['IFileOperation (FOF_ALLOWUNDO)', '$I/$R Recycle Bin', 'CF_HDROP + IContextMenu'],
+    guarantee:
+      'Isolates third-party shell extensions and blocking Windows file dialogs inside dedicated STA workers so Explorer hooks can never hang OxiDIR.',
+  },
+  {
+    id: 'async-thumbs-preview',
+    lane: 'worker',
+    laneBadge: 'Background Worker · GPUI-free',
+    title: 'Async Thumbs & Preview',
+    shortModules: 'thumbs.rs, preview.rs',
+    summary: 'IShellItemImageFactory, Quick Look, idle GPU trim',
+    description:
+      'Decodes image, video, and document previews off-thread via Windows Shell IShellItemImageFactory and pure-Rust parsers for Quick Look (Space), feeding textures back asynchronously.',
+    sourceModules: ['src/fs/thumbs.rs', 'src/fs/preview.rs', 'src/ui/preview_pane.rs'],
+    primitives: ['IShellItemImageFactory STA', 'Quick Look (Space)', 'Idle GPU texture trim'],
+    guarantee:
+      'Pending thumbnail decodes cancel automatically on scroll or folder exit, and idle GPU textures are trimmed cleanly to keep memory flat.',
   },
 ] as const;
 
