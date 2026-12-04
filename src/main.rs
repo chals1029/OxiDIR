@@ -20,6 +20,26 @@ fn main() {
         }
     };
 
+    let launch_target = oxidir::fs::parse_current_process_launch_target();
+    if let Some(ref target) = launch_target {
+        if oxidir::fs::try_forward_to_running_instance(target) {
+            return;
+        }
+    }
+    let ipc_rx = match oxidir::fs::try_start_single_instance_listener() {
+        Some(rx) => rx,
+        None => {
+            if let Some(ref target) = launch_target {
+                if oxidir::fs::try_forward_to_running_instance(target) {
+                    return;
+                }
+            }
+            // Updated child or secondary window: await release of the previous instance's
+            // listener slot in the background so folder handoffs keep reaching this window.
+            oxidir::fs::start_single_instance_listener_await_takeover()
+        }
+    };
+
     let config = AppConfig::load();
     let initial_bg = window_background(config.theme);
 
@@ -43,11 +63,9 @@ fn main() {
             };
 
             let cfg = config.clone();
-            if let Ok(window_handle) =
-                cx.open_window(options, move |window, cx| {
-                    cx.new(|cx| ChalzFilesApp::new(cfg, window, cx))
-                })
-            {
+            if let Ok(window_handle) = cx.open_window(options, move |window, cx| {
+                cx.new(|cx| ChalzFilesApp::new(cfg, launch_target, ipc_rx, window, cx))
+            }) {
                 let _ = window_handle.update(cx, |_, window, cx| {
                     window.set_background_appearance(initial_bg);
                     cx.activate(true);

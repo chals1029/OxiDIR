@@ -61,6 +61,8 @@ pub enum ShellMenuOutcome {
     /// Canonical Windows Delete verb chosen in the custom shell menu; caller routes this through
     /// OxiDIR's Recycle-Bin-only `OpsWorker` so Undo (`Ctrl+Z`) and progress UI stay intact.
     RecycleItems(Vec<PathBuf>),
+    /// Canonical Windows Properties verb chosen in the custom shell menu.
+    ShowProperties(Vec<PathBuf>),
     Cancelled,
     /// Another shell menu is already open.
     Busy,
@@ -303,9 +305,13 @@ fn run_shell_menu_session(
             Some(pos) => pos,
             None => {
                 let mut pt = POINT::default();
-                // SAFETY: valid out-pointer.
-                unsafe { GetCursorPos(&mut pt) }.map_err(|e| e.message())?;
-                (pt.x, pt.y)
+                // SAFETY: valid out-pointer. Custom rendering anchors to GPUI coordinates, so
+                // fall back cleanly to (0, 0) if the active desktop denies cursor queries.
+                if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                    (pt.x, pt.y)
+                } else {
+                    (0, 0)
+                }
             }
         };
 
@@ -876,20 +882,20 @@ fn extract_menu_bitmap_bgra(hbmp: HBITMAP) -> Option<ShellMenuIcon> {
     Some(ShellMenuIcon { width: w as u32, height: h as u32, bgra })
 }
 
-fn is_shell_delete_verb(menu: &IContextMenu, offset: u32) -> bool {
+fn is_shell_verb(menu: &IContextMenu, offset: u32, verb: &str) -> bool {
     let mut wide = [0u16; 256];
     let mut ansi = [0u8; 256];
     // SAFETY: both buffers have the advertised number of characters for the corresponding flag.
     unsafe {
         if menu.GetCommandString(offset as usize, GCS_VERBW, None, PSTR(wide.as_mut_ptr().cast()), wide.len() as u32).is_ok() {
             let end = wide.iter().position(|&ch| ch == 0).unwrap_or(wide.len());
-            if String::from_utf16_lossy(&wide[..end]).eq_ignore_ascii_case("delete") {
+            if String::from_utf16_lossy(&wide[..end]).eq_ignore_ascii_case(verb) {
                 return true;
             }
         }
         if menu.GetCommandString(offset as usize, GCS_VERBA, None, PSTR(ansi.as_mut_ptr()), ansi.len() as u32).is_ok() {
             let end = ansi.iter().position(|&ch| ch == 0).unwrap_or(ansi.len());
-            return ansi[..end].eq_ignore_ascii_case(b"delete");
+            return ansi[..end].eq_ignore_ascii_case(verb.as_bytes());
         }
     }
     false
@@ -907,8 +913,15 @@ fn invoke_session_command(
         return Err(format!("Invalid shell menu command ID ({cmd_id})"));
     }
     let offset = cmd_id - FIRST_CMD_ID;
+    if is_shell_verb(&bound.menu, offset, "properties") {
+        let paths = match req {
+            ShellMenuRequest::Items { paths, .. } => paths.clone(),
+            ShellMenuRequest::FolderBackground { dir, .. } => vec![dir.clone()],
+        };
+        return Ok(ShellMenuOutcome::ShowProperties(paths));
+    }
     if let ShellMenuRequest::Items { paths, .. } = req {
-        if is_shell_delete_verb(&bound.menu, offset) {
+        if is_shell_verb(&bound.menu, offset, "delete") {
             return Ok(ShellMenuOutcome::RecycleItems(paths.clone()));
         }
     }
@@ -975,6 +988,32 @@ fn invoke_command(bound: &BoundMenu, offset: u32, owner: HWND, x: i32, y: i32) -
 mod tests {
     use super::*;
     use crate::fs::bench::TempDir;
+
+    #[test]
+    fn custom_shell_properties_verb_returns_the_selected_paths() {
+        let tmp = TempDir::new("shell_menu_properties");
+        let file = tmp.path().join("example.txt");
+        std::fs::write(&file, "properties").unwrap();
+        let req = ShellMenuRequest::Items {
+            paths: vec![file.clone()],
+            screen_pos: Some((0, 0)),
+            extended_verbs: false,
+            dark_mode: false,
+        };
+        let ole = OleGuard::init();
+        assert!(ole.is_initialized());
+        let owner = OwnerWindow::create(0, 0).unwrap();
+        let bound = bind_context_menu(&req, owner.hwnd).unwrap();
+        let popup = PopupMenu::create().unwrap();
+        populate_menu(&bound.menu, popup.0, req.extended_verbs()).unwrap();
+
+        let command = read_hmenu_items(popup.0).unwrap().into_iter().find(|item| {
+            item.cmd_id >= FIRST_CMD_ID && is_shell_verb(&bound.menu, item.cmd_id - FIRST_CMD_ID, "properties")
+        }).expect("the Windows file menu should have a canonical Properties command");
+        let outcome = invoke_session_command(&req, &bound, command.cmd_id, owner.hwnd, 0, 0).unwrap();
+
+        assert_eq!(outcome, ShellMenuOutcome::ShowProperties(vec![file]));
+    }
     use windows::Win32::Graphics::Gdi::{CreateDIBSection, DeleteObject};
 
     #[test]

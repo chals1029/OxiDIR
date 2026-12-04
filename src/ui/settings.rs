@@ -33,6 +33,9 @@ pub fn render_settings(
     let sort_order = app.sort_order();
     let check_updates_on_startup = app.config.check_updates_on_startup;
     let update_state = app.update_state.clone();
+    let default_fm_status = app.default_fm_status.clone();
+    let default_fm_busy = app.default_fm_busy;
+    let default_fm_error = app.default_fm_error.clone();
 
     div()
         .id("settings-pane")
@@ -485,6 +488,181 @@ pub fn render_settings(
                                         )),
                                 )),
                         )
+                        // Behavior / Default File Manager
+                        .child({
+                            let (pill_label, pill_text_col, pill_bg, pill_border) =
+                                match &default_fm_status {
+                                    Some(st) if st.enabled && st.matches_current_exe => (
+                                        "Active",
+                                        t.success,
+                                        t.accent_wash,
+                                        t.border_strong,
+                                    ),
+                                    Some(st) if st.enabled => (
+                                        "Another OxiDIR Copy",
+                                        if t.is_light {
+                                            rgba(0xB45309FF)
+                                        } else {
+                                            rgba(0xFBBF24FF)
+                                        },
+                                        rgba(0xFBBF2420),
+                                        rgba(0xFBBF2466),
+                                    ),
+                                    Some(_) => (
+                                        "Windows Explorer",
+                                        t.text_muted,
+                                        t.surface_subtle,
+                                        t.border_hairline,
+                                    ),
+                                    None => (
+                                        "Checking...",
+                                        t.text_muted,
+                                        t.surface_subtle,
+                                        t.border_hairline,
+                                    ),
+                                };
+                            let is_enabled =
+                                default_fm_status.as_ref().is_some_and(|st| st.enabled);
+                            let matches_exe = default_fm_status
+                                .as_ref()
+                                .is_some_and(|st| st.matches_current_exe);
+                            let show_set_btn = !is_enabled || !matches_exe;
+                            let set_label = if is_enabled && !matches_exe {
+                                "Update to This EXE"
+                            } else {
+                                "Set as Default"
+                            };
+
+                            section_card("BEHAVIOR", card_w, z, t).child(
+                                div()
+                                    .id("settings-default-fm")
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px((10.0 * z).round()))
+                                    .w_full()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px((12.0 * z).round()))
+                                            .w_full()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(4.0))
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap(px((8.0 * z).round()))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(13.0 * z))
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::MEDIUM,
+                                                                    )
+                                                                    .text_color(t.text_primary)
+                                                                    .child("Default File Manager"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .px(px((8.0 * z).round()))
+                                                                    .py(px(1.5))
+                                                                    .rounded(px(999.0))
+                                                                    .bg(pill_bg)
+                                                                    .border_1()
+                                                                    .border_color(pill_border)
+                                                                    .text_size(px(10.5 * z))
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::MEDIUM,
+                                                                    )
+                                                                    .text_color(pill_text_col)
+                                                                    .child(pill_label),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.5 * z))
+                                                            .text_color(t.text_muted)
+                                                            .child(
+                                                                "Open folders and 'Show in folder' actions directly in OxiDIR (per-user HKCU, instant 1-click restore). In-app browser Open/Save dialogs remain managed by Windows.",
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px((8.0 * z).round()))
+                                                    .flex_shrink_0()
+                                                    .when(show_set_btn, |el| {
+                                                        let btn = div()
+                                                            .id("set-default-fm-enable")
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .h(px((30.0 * z).round()))
+                                                            .px(px((12.0 * z).round()))
+                                                            .rounded(px(999.0))
+                                                            .bg(t.cta_bg)
+                                                            .text_size(px(12.0 * z))
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .text_color(t.cta_text)
+                                                            .child(set_label);
+                                                        el.child(if !default_fm_busy {
+                                                            btn.cursor_pointer()
+                                                                .hover(|s| s.bg(t.cta_hover))
+                                                                .active(|s| s.opacity(0.86))
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.set_default_file_manager(cx);
+                                                                    },
+                                                                ))
+                                                        } else {
+                                                            btn.opacity(0.45)
+                                                        })
+                                                    })
+                                                    .when(is_enabled, |el| {
+                                                        el.child(action_pill(
+                                                            "set-default-fm-restore",
+                                                            "Restore Explorer",
+                                                            !default_fm_busy,
+                                                            z,
+                                                            t,
+                                                            cx.listener(|this, _, _, cx| {
+                                                                this.restore_default_file_manager(
+                                                                    cx,
+                                                                );
+                                                            }),
+                                                        ))
+                                                    }),
+                                            ),
+                                    )
+                                    .when_some(default_fm_error, |el, err| {
+                                        el.child(
+                                            div()
+                                                .px(px((10.0 * z).round()))
+                                                .py(px((6.0 * z).round()))
+                                                .rounded(px(8.0))
+                                                .bg(t.danger_wash)
+                                                .border_1()
+                                                .border_color(t.danger)
+                                                .text_size(px(11.5 * z))
+                                                .text_color(t.danger)
+                                                .child(err),
+                                        )
+                                    }),
+                            )
+                        })
                         // Updates & About
                         .child({
                             let update_status_line: Option<(String, gpui::Rgba)> = match &update_state {

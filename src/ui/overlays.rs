@@ -5,11 +5,12 @@ use std::sync::Arc;
 
 use oxidir::fs::{
     BatchRenameRow, BatchRenameSpec, BatchRenameTarget, BatchRowStatus, CaseMode, DuplicateGroup,
-    DuplicateStage, FileEntry, IconCategory, QuickLookData, SearchHit, ZipEntryInfo,
-    format_filetime_local, format_size, preview_batch_rename,
+    DuplicateStage, FileEntry, IconCategory, ItemProperties, PropertiesKind, QuickLookData,
+    SearchHit, ZipEntryInfo, extension_info, format_filetime_detailed, format_filetime_local,
+    format_size, intern_extension, preview_batch_rename,
 };
 use gpui::{
-    Context, Entity, IntoElement, MouseButton, ObjectFit, RenderImage, SharedString,
+    Context, Entity, IntoElement, MouseButton, ObjectFit, RenderImage, ScrollHandle, SharedString,
     UniformListScrollHandle, Window, div, img, prelude::*, px, relative, rgba, svg, uniform_list,
 };
 
@@ -302,6 +303,32 @@ pub struct DuplicateFinderState {
     pub elapsed_ms: Option<u64>,
     pub error: Option<String>,
     pub status_message: Option<String>,
+}
+
+pub struct PropertiesModalState {
+    pub generation: u64,
+    pub paths: Vec<PathBuf>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub props: Option<ItemProperties>,
+    pub name_input: Entity<ChalzInput>,
+    pub name_draft: String,
+    pub size_loading: bool,
+    pub size_cancel: Arc<AtomicBool>,
+    pub size_bytes: u64,
+    pub size_on_disk_bytes: u64,
+    pub contains_files: u64,
+    pub contains_folders: u64,
+    pub size_skipped_errors: u64,
+    pub readonly_draft: Option<bool>,
+    pub hidden_draft: Option<bool>,
+    pub applying: bool,
+    pub apply_error: Option<String>,
+    pub hash_loading: bool,
+    pub hash_cancel: Arc<AtomicBool>,
+    pub sha256: Option<String>,
+    pub hash_error: Option<String>,
+    pub scroll_handle: ScrollHandle,
 }
 
 fn backdrop_color(t: &ThemeColors) -> gpui::Rgba {
@@ -2604,4 +2631,1167 @@ pub fn render_duplicate_finder_modal(
                 ),
         )
         .into_any_element()
+}
+
+pub fn render_properties_modal(
+    app: &mut ChalzFilesApp,
+    window: &mut Window,
+    cx: &mut Context<ChalzFilesApp>,
+) -> impl IntoElement {
+    let Some(pm) = app.properties_modal.as_ref() else {
+        return div().into_any_element();
+    };
+
+    let t = app.theme;
+    let z = app.zoom_scale();
+    let icon_style = app.config.icon_style;
+    let vp = window.viewport_size();
+    let vp_w = f32::from(vp.width);
+    let vp_h = f32::from(vp.height);
+    let modal_w = (460.0 * z).min(vp_w - 32.0).max(320.0).round();
+    let max_card_h = (vp_h - 40.0).min(620.0 * z).max(260.0).round();
+    let max_body_h = (max_card_h - 124.0 * z).max(120.0).round();
+
+    let loading = pm.loading;
+    let error = pm.error.clone();
+    let props = pm.props.clone();
+    let name_input = pm.name_input.clone();
+    let name_draft = pm.name_draft.clone();
+    let size_loading = pm.size_loading;
+    let size_bytes = pm.size_bytes;
+    let size_on_disk_bytes = pm.size_on_disk_bytes;
+    let contains_files = pm.contains_files;
+    let contains_folders = pm.contains_folders;
+    let size_skipped_errors = pm.size_skipped_errors;
+    let readonly_draft = pm.readonly_draft;
+    let hidden_draft = pm.hidden_draft;
+    let applying = pm.applying;
+    let apply_error = pm.apply_error.clone();
+    let hash_loading = pm.hash_loading;
+    let sha256 = pm.sha256.clone();
+    let hash_error = pm.hash_error.clone();
+    let scroll_handle = pm.scroll_handle.clone();
+    let copied_feedback = app.copied_path_feedback;
+
+    let (header_icon, header_icon_col, title_text, subtitle_text, can_rename) = match &props {
+        Some(p) => {
+            let (icon, col) = match p.kind {
+                PropertiesKind::Folder => (
+                    "icons/cat-folder.svg",
+                    category_icon_color(IconCategory::Folder, icon_style, &t),
+                ),
+                PropertiesKind::Drive => ("icons/drive.svg", t.accent_primary),
+                PropertiesKind::Multi { .. } => ("icons/layers.svg", t.accent_primary),
+                PropertiesKind::File => {
+                    let cat = p
+                        .extension
+                        .as_deref()
+                        .map(|ext| extension_info(intern_extension(ext)).category)
+                        .unwrap_or(IconCategory::Default);
+                    (
+                        category_icon_path(cat),
+                        category_icon_color(cat, icon_style, &t),
+                    )
+                }
+            };
+            (
+                icon,
+                col,
+                p.display_name.clone(),
+                p.type_description.clone(),
+                p.can_rename,
+            )
+        }
+        None => (
+            "icons/wrench.svg",
+            t.accent_primary,
+            "Properties".to_string(),
+            if loading {
+                "Reading item metadata...".to_string()
+            } else {
+                "Unavailable".to_string()
+            },
+            false,
+        ),
+    };
+
+    let is_dirty = props.as_ref().is_some_and(|p| {
+        let name_dirty = p.can_rename && name_draft != p.display_name;
+        let attrs_dirty =
+            p.can_edit_attributes && (readonly_draft != p.readonly || hidden_draft != p.hidden);
+        name_dirty || attrs_dirty
+    });
+    let can_apply = !loading && !applying && props.is_some() && is_dirty;
+    let has_any_path = props
+        .as_ref()
+        .is_some_and(|p| !p.paths.is_empty());
+
+    let body = if loading {
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px((10.0 * z).round()))
+            .py(px((20.0 * z).round()))
+            .px(px((12.0 * z).round()))
+            .rounded(px(10.0))
+            .bg(t.inset_bg)
+            .border_1()
+            .border_color(t.inset_border)
+            .child(
+                svg()
+                    .path("icons/wrench.svg")
+                    .size(px(16.0 * z))
+                    .text_color(t.accent_primary),
+            )
+            .child(
+                div()
+                    .text_size(px(12.5 * z))
+                    .text_color(t.text_secondary)
+                    .child("Loading Windows item properties..."),
+            )
+            .into_any_element()
+    } else if let Some(err) = error {
+        div()
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap(px((10.0 * z).round()))
+            .p(px((12.0 * z).round()))
+            .rounded(px(10.0))
+            .bg(t.danger_wash)
+            .border_1()
+            .border_color(t.danger)
+            .child(
+                svg()
+                    .path("icons/alert-triangle.svg")
+                    .size(px(16.0 * z))
+                    .flex_shrink_0()
+                    .text_color(t.danger),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(12.0 * z))
+                    .text_color(t.danger)
+                    .child(err),
+            )
+            .into_any_element()
+    } else if let Some(p) = props {
+        let is_drive = p.kind == PropertiesKind::Drive;
+        let show_contains = matches!(
+            p.kind,
+            PropertiesKind::Folder | PropertiesKind::Multi { .. }
+        );
+        let has_timestamps = p.created_filetime.is_some()
+            || p.modified_filetime.is_some()
+            || p.accessed_filetime.is_some();
+        let has_attr_pills = p.system || p.archive || p.is_symlink;
+
+        let mut sections = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .gap(px((12.0 * z).round()));
+
+        // Section 1: Location (+ Symlink Target)
+        let mut loc_sec = div()
+            .flex()
+            .flex_col()
+            .gap(px((8.0 * z).round()))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px((10.0 * z).round()))
+                    .child(
+                        div()
+                            .w(px((96.0 * z).round()))
+                            .flex_shrink_0()
+                            .text_size(px(11.5 * z))
+                            .text_color(t.text_muted)
+                            .child("Location"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px((6.0 * z).round()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_size(px(12.0 * z))
+                                    .text_color(t.text_primary)
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .child(p.location.clone()),
+                            )
+                            .when(!is_drive, |el| {
+                                el.child(
+                                    div()
+                                        .id("properties-copy-location")
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .w(px((24.0 * z).round()))
+                                        .h(px((24.0 * z).round()))
+                                        .rounded(px(6.0))
+                                        .flex_shrink_0()
+                                        .bg(t.surface_subtle)
+                                        .border_1()
+                                        .border_color(t.border_hairline)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(t.surface_hover))
+                                        .active(|s| s.opacity(0.86))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.copy_properties_location(cx);
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path(if copied_feedback {
+                                                    "icons/check.svg"
+                                                } else {
+                                                    "icons/copy.svg"
+                                                })
+                                                .size(px(12.0 * z))
+                                                .text_color(if copied_feedback {
+                                                    t.accent_primary
+                                                } else {
+                                                    t.text_secondary
+                                                }),
+                                        ),
+                                )
+                            }),
+                    ),
+            );
+
+        if p.is_symlink {
+            if let Some(target) = &p.symlink_target {
+                loc_sec = loc_sec.child(prop_kv_row(
+                    "Target",
+                    target.clone(),
+                    true,
+                    z,
+                    t,
+                ));
+            }
+        }
+        sections = sections.child(loc_sec);
+
+        // Section 2: Storage / Size
+        sections = sections.child(div().h(px(1.0)).w_full().bg(t.border_hairline));
+        if is_drive {
+            let total = p.drive_total_bytes.unwrap_or(0);
+            let free = p.drive_free_bytes.unwrap_or(0);
+            let used = total.saturating_sub(free);
+            let used_pct = if total > 0 {
+                (used as f64 / total as f64).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+            let mut drive_sec = div()
+                .flex()
+                .flex_col()
+                .gap(px((8.0 * z).round()));
+            if let Some(fs) = &p.drive_filesystem {
+                drive_sec = drive_sec.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px((10.0 * z).round()))
+                        .child(
+                            div()
+                                .w(px((96.0 * z).round()))
+                                .flex_shrink_0()
+                                .text_size(px(11.5 * z))
+                                .text_color(t.text_muted)
+                                .child("File system"),
+                        )
+                        .child(
+                            div()
+                                .px(px((8.0 * z).round()))
+                                .py(px(2.0))
+                                .rounded(px(999.0))
+                                .bg(t.accent_wash)
+                                .border_1()
+                                .border_color(t.accent_secondary)
+                                .text_size(px(11.0 * z))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(t.accent_primary)
+                                .child(fs.clone()),
+                        ),
+                );
+            }
+            drive_sec = drive_sec
+                .child(prop_kv_row(
+                    "Used space",
+                    format!("{} ({} bytes)", format_size(used), format_thousands_u64(used)),
+                    false,
+                    z,
+                    t,
+                ))
+                .child(prop_kv_row(
+                    "Free space",
+                    format!("{} ({} bytes)", format_size(free), format_thousands_u64(free)),
+                    false,
+                    z,
+                    t,
+                ))
+                .child(prop_kv_row(
+                    "Capacity",
+                    format!(
+                        "{} ({} bytes)",
+                        format_size(total),
+                        format_thousands_u64(total)
+                    ),
+                    false,
+                    z,
+                    t,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .pt(px(2.0))
+                        .child(
+                            div()
+                                .h(px(6.0))
+                                .w_full()
+                                .rounded(px(999.0))
+                                .overflow_hidden()
+                                .bg(t.inset_bg)
+                                .border_1()
+                                .border_color(t.inset_border)
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(used_pct))
+                                        .rounded(px(999.0))
+                                        .bg(t.accent_primary),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0 * z))
+                                .text_color(t.text_muted)
+                                .child(format!("{:.1}% used", used_pct * 100.0)),
+                        ),
+                );
+            sections = sections.child(drive_sec);
+        } else {
+            let size_label = format!(
+                "{} ({} bytes)",
+                format_size(size_bytes),
+                format_thousands_u64(size_bytes)
+            );
+            let disk_label = if size_loading && size_on_disk_bytes == 0 {
+                "Calculating...".to_string()
+            } else {
+                format!(
+                    "{} ({} bytes)",
+                    format_size(size_on_disk_bytes),
+                    format_thousands_u64(size_on_disk_bytes)
+                )
+            };
+
+            let mut size_sec = div()
+                .flex()
+                .flex_col()
+                .gap(px((8.0 * z).round()))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px((10.0 * z).round()))
+                        .child(
+                            div()
+                                .w(px((96.0 * z).round()))
+                                .flex_shrink_0()
+                                .text_size(px(11.5 * z))
+                                .text_color(t.text_muted)
+                                .child("Size"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px((8.0 * z).round()))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0 * z))
+                                        .text_color(t.text_primary)
+                                        .child(size_label),
+                                )
+                                .when(size_loading, |el| {
+                                    el.child(
+                                        div()
+                                            .px(px((7.0 * z).round()))
+                                            .py(px(1.5))
+                                            .rounded(px(999.0))
+                                            .bg(t.accent_wash)
+                                            .text_size(px(10.0 * z))
+                                            .text_color(t.accent_primary)
+                                            .child("Calculating..."),
+                                    )
+                                }),
+                        ),
+                )
+                .child(prop_kv_row("Size on disk", disk_label, false, z, t));
+
+            if show_contains {
+                let mut contains_text = format!(
+                    "{} Files, {} Folders",
+                    format_thousands_u64(contains_files),
+                    format_thousands_u64(contains_folders),
+                );
+                if size_skipped_errors > 0 {
+                    contains_text.push_str(&format!(
+                        " · {} unreadable skipped",
+                        format_thousands_u64(size_skipped_errors)
+                    ));
+                }
+                size_sec = size_sec.child(prop_kv_row("Contains", contains_text, false, z, t));
+            }
+            sections = sections.child(size_sec);
+        }
+
+        // Section 3: Timestamps
+        if has_timestamps {
+            sections = sections.child(div().h(px(1.0)).w_full().bg(t.border_hairline));
+            let fmt_time = |opt: Option<u64>| {
+                opt.map(format_filetime_detailed)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "—".to_string())
+            };
+            sections = sections.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px((8.0 * z).round()))
+                    .child(prop_kv_row(
+                        "Created",
+                        fmt_time(p.created_filetime),
+                        false,
+                        z,
+                        t,
+                    ))
+                    .child(prop_kv_row(
+                        "Modified",
+                        fmt_time(p.modified_filetime),
+                        false,
+                        z,
+                        t,
+                    ))
+                    .child(prop_kv_row(
+                        "Accessed",
+                        fmt_time(p.accessed_filetime),
+                        false,
+                        z,
+                        t,
+                    )),
+            );
+        }
+
+        // Section 4: Attributes
+        if p.can_edit_attributes || has_attr_pills {
+            sections = sections.child(div().h(px(1.0)).w_full().bg(t.border_hairline));
+            let mut attr_sec = div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px((10.0 * z).round()))
+                .child(
+                    div()
+                        .w(px((96.0 * z).round()))
+                        .flex_shrink_0()
+                        .pt(px(3.0))
+                        .text_size(px(11.5 * z))
+                        .text_color(t.text_muted)
+                        .child("Attributes"),
+                );
+
+            let mut attr_controls = div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .gap(px((8.0 * z).round()));
+
+            if p.can_edit_attributes {
+                attr_controls = attr_controls.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px((18.0 * z).round()))
+                        .child(prop_tristate_checkbox(
+                            "prop-attr-readonly",
+                            "Read-only",
+                            readonly_draft,
+                            !applying,
+                            z,
+                            t,
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_properties_readonly(cx);
+                            }),
+                        ))
+                        .child(prop_tristate_checkbox(
+                            "prop-attr-hidden",
+                            "Hidden",
+                            hidden_draft,
+                            !applying,
+                            z,
+                            t,
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_properties_hidden(cx);
+                            }),
+                        )),
+                );
+            }
+
+            if has_attr_pills {
+                let mut pills = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px((6.0 * z).round()));
+                if p.system {
+                    pills = pills.child(prop_attr_pill("System", z, t));
+                }
+                if p.archive {
+                    pills = pills.child(prop_attr_pill("Archive", z, t));
+                }
+                if p.is_symlink {
+                    pills = pills.child(prop_attr_pill("Symlink", z, t));
+                }
+                attr_controls = attr_controls.child(pills);
+            }
+
+            attr_sec = attr_sec.child(attr_controls);
+            sections = sections.child(attr_sec);
+        }
+
+        // Section 5: SHA-256 Checksum
+        if p.can_hash {
+            sections = sections.child(div().h(px(1.0)).w_full().bg(t.border_hairline));
+            let hash_content = if let Some(hash) = sha256 {
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px((6.0 * z).round()))
+                    .w_full()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .px(px((8.0 * z).round()))
+                            .py(px((5.0 * z).round()))
+                            .rounded(px(7.0))
+                            .bg(t.inset_bg)
+                            .border_1()
+                            .border_color(t.inset_border)
+                            .font_family("Cascadia Mono")
+                            .text_size(px(10.5 * z))
+                            .text_color(t.text_primary)
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(hash),
+                    )
+                    .child(
+                        div()
+                            .id("properties-copy-sha256")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px((26.0 * z).round()))
+                            .h(px((26.0 * z).round()))
+                            .rounded(px(6.0))
+                            .flex_shrink_0()
+                            .bg(t.surface_subtle)
+                            .border_1()
+                            .border_color(t.border_hairline)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.surface_hover))
+                            .active(|s| s.opacity(0.86))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.copy_properties_sha256(cx);
+                            }))
+                            .child(
+                                svg()
+                                    .path("icons/copy.svg")
+                                    .size(px(12.0 * z))
+                                    .text_color(t.text_secondary),
+                            ),
+                    )
+                    .into_any_element()
+            } else if hash_loading {
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px((6.0 * z).round()))
+                    .h(px((26.0 * z).round()))
+                    .px(px((10.0 * z).round()))
+                    .rounded(px(7.0))
+                    .bg(t.accent_wash)
+                    .border_1()
+                    .border_color(t.accent_secondary)
+                    .child(
+                        svg()
+                            .path("icons/hash.svg")
+                            .size(px(12.5 * z))
+                            .text_color(t.accent_primary),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5 * z))
+                            .text_color(t.accent_primary)
+                            .child("Hashing..."),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap(px((6.0 * z).round()))
+                    .child(
+                        div()
+                            .id("properties-compute-sha256")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px((6.0 * z).round()))
+                            .h(px((28.0 * z).round()))
+                            .px(px((10.0 * z).round()))
+                            .rounded(px(7.0))
+                            .bg(t.surface_subtle)
+                            .border_1()
+                            .border_color(t.border_hairline)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.surface_hover))
+                            .active(|s| s.opacity(0.86))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start_properties_sha256(cx);
+                            }))
+                            .child(
+                                svg()
+                                    .path("icons/hash.svg")
+                                    .size(px(12.5 * z))
+                                    .text_color(t.text_secondary),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5 * z))
+                                    .text_color(t.text_primary)
+                                    .child("Compute SHA-256"),
+                            ),
+                    )
+                    .when_some(hash_error, |el, err| {
+                        el.child(
+                            div()
+                                .text_size(px(11.0 * z))
+                                .text_color(t.danger)
+                                .child(err),
+                        )
+                    })
+                    .into_any_element()
+            };
+
+            sections = sections.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px((10.0 * z).round()))
+                    .child(
+                        div()
+                            .w(px((96.0 * z).round()))
+                            .flex_shrink_0()
+                            .text_size(px(11.5 * z))
+                            .text_color(t.text_muted)
+                            .child("SHA-256"),
+                    )
+                    .child(div().flex_1().min_w_0().child(hash_content)),
+            );
+        }
+
+        sections.into_any_element()
+    } else {
+        div().into_any_element()
+    };
+
+    div()
+        .id("properties-backdrop")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(backdrop_color(&t))
+        .occlude()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, window, cx| {
+                this.close_properties_modal(Some(window), cx);
+            }),
+        )
+        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .child(
+            div()
+                .id("properties-modal")
+                .flex()
+                .flex_col()
+                .w(px(modal_w))
+                .max_h(px(max_card_h))
+                .rounded(px(14.0))
+                .overflow_hidden()
+                .bg(t.surface_elevated)
+                .border_1()
+                .border_color(t.glass_rim)
+                .shadow_lg()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                // Header
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px((12.0 * z).round()))
+                        .px(px((16.0 * z).round()))
+                        .py(px((12.0 * z).round()))
+                        .border_b_1()
+                        .border_color(t.border_hairline)
+                        .bg(t.header_wash)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px((12.0 * z).round()))
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .w(px((38.0 * z).round()))
+                                        .h(px((38.0 * z).round()))
+                                        .rounded(px(10.0))
+                                        .flex_shrink_0()
+                                        .bg(t.tile_bg)
+                                        .border_1()
+                                        .border_color(t.border_hairline)
+                                        .child(
+                                            svg()
+                                                .path(header_icon)
+                                                .size(px(20.0 * z))
+                                                .text_color(header_icon_col),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap(px(4.0))
+                                        .child(if can_rename {
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .h(px((30.0 * z).round()))
+                                                .px(px((10.0 * z).round()))
+                                                .rounded(px(8.0))
+                                                .bg(t.inset_bg)
+                                                .border_1()
+                                                .border_color(t.inset_border)
+                                                .child(name_input)
+                                                .into_any_element()
+                                        } else {
+                                            div()
+                                                .text_size(px(14.5 * z))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(t.text_primary)
+                                                .overflow_hidden()
+                                                .text_ellipsis()
+                                                .whitespace_nowrap()
+                                                .child(title_text)
+                                                .into_any_element()
+                                        })
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5 * z))
+                                                .text_color(t.text_muted)
+                                                .overflow_hidden()
+                                                .text_ellipsis()
+                                                .whitespace_nowrap()
+                                                .child(subtitle_text),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("properties-close-x")
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .w(px((26.0 * z).round()))
+                                .h(px((26.0 * z).round()))
+                                .rounded(px(7.0))
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.surface_hover))
+                                .active(|s| s.opacity(0.86))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_properties_modal(Some(window), cx);
+                                }))
+                                .child(
+                                    svg()
+                                        .path("icons/close.svg")
+                                        .size(px(12.0 * z))
+                                        .text_color(t.text_secondary),
+                                ),
+                        ),
+                )
+                // Scrollable Body
+                .child(
+                    div()
+                        .id("properties-body-scroll")
+                        .w_full()
+                        .max_h(px(max_body_h))
+                        .overflow_y_scroll()
+                        .track_scroll(&scroll_handle)
+                        .p(px((16.0 * z).round()))
+                        .child(body),
+                )
+                .when_some(apply_error, |el, msg| {
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px((8.0 * z).round()))
+                            .px(px((16.0 * z).round()))
+                            .py(px((7.0 * z).round()))
+                            .border_t_1()
+                            .border_color(t.danger)
+                            .bg(t.danger_wash)
+                            .child(
+                                svg()
+                                    .path("icons/alert-triangle.svg")
+                                    .size(px(13.0 * z))
+                                    .flex_shrink_0()
+                                    .text_color(t.danger),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(11.5 * z))
+                                    .text_color(t.danger)
+                                    .child(msg),
+                            ),
+                    )
+                })
+                // Footer
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px((8.0 * z).round()))
+                        .px(px((16.0 * z).round()))
+                        .py(px((10.0 * z).round()))
+                        .border_t_1()
+                        .border_color(t.border_hairline)
+                        .bg(t.header_wash)
+                        .child({
+                            let btn = div()
+                                .id("properties-windows-btn")
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px((6.0 * z).round()))
+                                .h(px((28.0 * z).round()))
+                                .px(px((9.0 * z).round()))
+                                .rounded(px(7.0))
+                                .text_size(px(11.5 * z))
+                                .text_color(t.text_muted)
+                                .child(
+                                    svg()
+                                        .path("icons/external-link.svg")
+                                        .size(px(12.0 * z))
+                                        .text_color(t.text_muted),
+                                )
+                                .child("Windows Properties...");
+                            if has_any_path {
+                                btn.cursor_pointer()
+                                    .hover(|s| s.bg(t.surface_hover).text_color(t.text_secondary))
+                                    .active(|s| s.opacity(0.86))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_legacy_windows_properties(cx);
+                                    }))
+                            } else {
+                                btn.opacity(0.4)
+                            }
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px((8.0 * z).round()))
+                                .child(
+                                    div()
+                                        .id("properties-cancel-btn")
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .h(px((30.0 * z).round()))
+                                        .px(px((12.0 * z).round()))
+                                        .rounded(px(8.0))
+                                        .bg(t.surface_subtle)
+                                        .border_1()
+                                        .border_color(t.border_hairline)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(t.surface_hover))
+                                        .active(|s| s.opacity(0.86))
+                                        .text_size(px(12.0 * z))
+                                        .text_color(t.text_secondary)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.close_properties_modal(Some(window), cx);
+                                        }))
+                                        .child("Cancel"),
+                                )
+                                .child({
+                                    let btn = div()
+                                        .id("properties-apply-btn")
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .h(px((30.0 * z).round()))
+                                        .px(px((12.0 * z).round()))
+                                        .rounded(px(8.0))
+                                        .bg(t.surface_subtle)
+                                        .border_1()
+                                        .border_color(t.border_hairline)
+                                        .text_size(px(12.0 * z))
+                                        .text_color(if can_apply {
+                                            t.text_primary
+                                        } else {
+                                            t.text_muted
+                                        })
+                                        .child("Apply");
+                                    if can_apply {
+                                        btn.cursor_pointer()
+                                            .hover(|s| s.bg(t.surface_hover))
+                                            .active(|s| s.opacity(0.86))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.apply_properties_modal(
+                                                    false,
+                                                    Some(window),
+                                                    cx,
+                                                );
+                                            }))
+                                    } else {
+                                        btn.opacity(0.45)
+                                    }
+                                })
+                                .child({
+                                    let enabled = !applying;
+                                    let btn = div()
+                                        .id("properties-ok-btn")
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .h(px((30.0 * z).round()))
+                                        .px(px((14.0 * z).round()))
+                                        .rounded(px(8.0))
+                                        .bg(t.cta_bg)
+                                        .text_size(px(12.0 * z))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(t.cta_text)
+                                        .child(if applying { "Saving..." } else { "OK" });
+                                    if enabled {
+                                        btn.cursor_pointer()
+                                            .hover(|s| s.bg(t.cta_hover))
+                                            .active(|s| s.opacity(0.86))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.apply_properties_modal(
+                                                    true,
+                                                    Some(window),
+                                                    cx,
+                                                );
+                                            }))
+                                    } else {
+                                        btn.opacity(0.45)
+                                    }
+                                }),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
+fn format_thousands_u64(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (idx, ch) in s.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
+fn prop_kv_row(
+    label: &'static str,
+    value: String,
+    mono: bool,
+    z: f32,
+    t: ThemeColors,
+) -> impl IntoElement {
+    let mut val_el = div()
+        .flex_1()
+        .min_w_0()
+        .text_size(px(if mono { 11.0 * z } else { 12.0 * z }))
+        .text_color(t.text_primary)
+        .overflow_hidden()
+        .text_ellipsis()
+        .whitespace_nowrap();
+    if mono {
+        val_el = val_el.font_family("Cascadia Mono");
+    }
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px((10.0 * z).round()))
+        .child(
+            div()
+                .w(px((96.0 * z).round()))
+                .flex_shrink_0()
+                .text_size(px(11.5 * z))
+                .text_color(t.text_muted)
+                .child(label),
+        )
+        .child(val_el.child(value))
+}
+
+fn prop_attr_pill(label: &'static str, z: f32, t: ThemeColors) -> impl IntoElement {
+    div()
+        .px(px((8.0 * z).round()))
+        .py(px(2.0))
+        .rounded(px(999.0))
+        .bg(t.surface_subtle)
+        .border_1()
+        .border_color(t.border_hairline)
+        .text_size(px(10.5 * z))
+        .text_color(t.text_secondary)
+        .child(label)
+}
+
+fn prop_tristate_checkbox(
+    id: &'static str,
+    label: &'static str,
+    state: Option<bool>,
+    enabled: bool,
+    z: f32,
+    t: ThemeColors,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let is_checked = state == Some(true);
+    let is_mixed = state.is_none();
+
+    let box_el = div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px((16.0 * z).round()))
+        .h(px((16.0 * z).round()))
+        .rounded(px(4.5))
+        .flex_shrink_0()
+        .border_1()
+        .border_color(if is_checked {
+            t.accent_primary
+        } else if is_mixed {
+            t.accent_secondary
+        } else {
+            t.border_strong
+        })
+        .bg(if is_checked {
+            t.cta_bg
+        } else if is_mixed {
+            t.accent_wash
+        } else {
+            rgba(0x00000000)
+        })
+        .when(is_checked, |el| {
+            el.child(
+                svg()
+                    .path("icons/check.svg")
+                    .size(px(10.5 * z))
+                    .text_color(t.cta_text),
+            )
+        })
+        .when(is_mixed, |el| {
+            el.child(
+                div()
+                    .w(px((8.0 * z).round()))
+                    .h(px(1.8))
+                    .rounded(px(1.0))
+                    .bg(t.accent_primary),
+            )
+        });
+
+    let el = div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px((8.0 * z).round()))
+        .py(px(2.0))
+        .child(box_el)
+        .child(
+            div()
+                .text_size(px(12.0 * z))
+                .text_color(t.text_primary)
+                .child(label),
+        );
+
+    if enabled {
+        el.cursor_pointer()
+            .active(|s| s.opacity(0.86))
+            .on_click(on_click)
+    } else {
+        el.opacity(0.5)
+    }
 }

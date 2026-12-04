@@ -19,23 +19,26 @@ use std::time::Duration;
 use compact_str::CompactString;
 
 use oxidir::fs::{
-    ArchiveEvent, BatchRenameSpec, BatchRenameTarget, BatchRowStatus, DirCache, DuplicateEvent,
-    DuplicateStage, FileEntry, FileOpEvent, FileOpRequest, FilterSortSpec, FolderSizeEvent,
-    FolderSizeWorker, FolderWatcher, FsErrorKind, IconCategory, OleDragOutcome, OpsWorker,
-    PreviewData, PreviewHandle, PreviewResult, QuickLookData, QuickLookHandle, QuickLookResult,
+    ArchiveEvent, AttributeUpdate, BatchRenameSpec, BatchRenameTarget, BatchRowStatus,
+    DefaultFmStatus, DirCache, DuplicateEvent, DuplicateStage, FileEntry, FileOpEvent,
+    FileOpRequest, FilterSortSpec, FolderSizeEvent, FolderSizeWorker, FolderWatcher, FsErrorKind,
+    IconCategory, LaunchTarget, OleDragOutcome, OpsWorker, PreviewData, PreviewHandle,
+    PreviewResult, PropertiesSizeEvent, QuickLookData, QuickLookHandle, QuickLookResult,
     RecycleItem, SEARCH_MAX_RESULTS, ScanEvent, ScannerHandle, SearchEvent, SearchSpec,
     SearchWorker, ShellMenuIcon, ShellMenuItem, ShellMenuOutcome, ShellMenuRequest,
     ShellMenuSession, SidebarRoots, SortColumn, SortOrder, ThumbResult, ThumbWorker, UndoEntry,
     UndoStack, UndoStepOutcome, UpdateCheckOutcome, UpdateInfo, UpdateInstallEvent, WatchEvent,
-    check_for_updates_async, compress_to_zip_async, create_new_text_file,
+    apply_attributes_async, check_for_updates_async, compress_to_zip_async,
+    compute_file_sha256_async, compute_properties_size_async, create_new_text_file,
     download_and_apply_update_async, empty_recycle_bin_async, execute_batch_rename_async,
-    extract_zip_async, filter_and_sort, find_duplicates_async, format_size, is_ctrl_down,
-    list_recycle_bin_async, load_sidebar_roots_async, open_in_explorer, open_item,
-    open_shell_menu_session_async, open_with_dialog_async, preview_batch_rename,
-    restore_recycle_items_async, run_redo_step_async, run_undo_step_async, same_volume,
-    set_desktop_wallpaper_async, show_properties_dialog, show_shell_context_menu_async,
-    start_ole_drag_out, sync_win32_menu_theme, unique_extract_subfolder, unique_zip_dest,
-    validate_file_name,
+    extract_zip_async, filter_and_sort, find_duplicates_async, format_size,
+    get_default_file_manager_status, is_ctrl_down, list_recycle_bin_async, load_properties_async,
+    load_sidebar_roots_async, open_in_explorer, open_item, open_shell_menu_session_async,
+    open_with_dialog_async, preview_batch_rename, restore_recycle_items_async,
+    restore_windows_explorer_default, run_redo_step_async, run_undo_step_async, same_volume,
+    set_as_default_file_manager, set_desktop_wallpaper_async, show_properties_dialog,
+    show_shell_context_menu_async, start_ole_drag_out, sync_win32_menu_theme,
+    unique_extract_subfolder, unique_zip_dest, validate_file_name,
 };
 use gpui::{
     App, ClipboardItem, Context, DragMoveEvent, Entity, FocusHandle, Focusable, IntoElement,
@@ -51,8 +54,9 @@ use crate::config::{
 use crate::ui::icons::{category_icon_color, category_icon_path};
 use crate::ui::overlays::{
     BatchRenameState, CommandPaletteState, DuplicateFinderState, PaletteCommandId, PaletteRow,
-    QuickLookState, render_batch_rename_modal, render_command_palette_modal,
-    render_duplicate_finder_modal, render_quick_look_modal,
+    PropertiesModalState, QuickLookState, render_batch_rename_modal,
+    render_command_palette_modal, render_duplicate_finder_modal, render_properties_modal,
+    render_quick_look_modal,
 };
 use crate::ui::text_input::ChalzInput;
 use crate::ui::theme::{ThemeColors, window_background};
@@ -523,6 +527,9 @@ pub struct ChalzFilesApp {
     pub command_palette: Option<CommandPaletteState>,
     pub batch_rename: Option<BatchRenameState>,
     pub duplicate_finder: Option<DuplicateFinderState>,
+    pub properties_modal: Option<PropertiesModalState>,
+    pub properties_modal_gen: u64,
+    pub pending_properties_rename: Option<(u64, u64, PathBuf, String, bool)>,
     pub thumb_worker: ThumbWorker,
     pub thumb_gen: u64,
     pub thumb_cache: HashMap<PathBuf, CachedThumb>,
@@ -545,6 +552,9 @@ pub struct ChalzFilesApp {
     pub sort_dismissed_at_pos: Option<Point<Pixels>>,
     pub settings_open: bool,
     pub settings_scroll_handle: ScrollHandle,
+    pub default_fm_status: Option<DefaultFmStatus>,
+    pub default_fm_busy: bool,
+    pub default_fm_error: Option<String>,
     pub update_state: UpdateUiState,
     pub update_check_gen: u64,
     pub context_menu: Option<ContextMenuState>,
@@ -568,10 +578,19 @@ pub struct ChalzFilesApp {
 }
 
 impl ChalzFilesApp {
-    pub fn new(config: AppConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        config: AppConfig,
+        launch_target: Option<LaunchTarget>,
+        ipc_rx: flume::Receiver<LaunchTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let theme = ThemeColors::for_theme(config.theme);
         sync_win32_menu_theme(!theme.is_light);
-        let start_path = config.resolve_start_path();
+        let start_path = launch_target
+            .as_ref()
+            .map(|t| t.dir.clone())
+            .unwrap_or_else(|| config.resolve_start_path());
         let zoom_scale = (config.zoom_percent.clamp(ZOOM_MIN, 125) as f32) / 100.0;
         window.set_rem_size(px(16.0 * zoom_scale));
         let app_weak = cx.weak_entity();
@@ -676,7 +695,16 @@ impl ChalzFilesApp {
         let folder_size_worker = FolderSizeWorker::spawn();
         let thumb_worker = ThumbWorker::spawn();
         thumb_worker.set_generation(1);
-        let initial_tab = TabState::new(1, start_path.clone());
+        let mut initial_tab = TabState::new(1, start_path.clone());
+        if let Some(item_name) = launch_target
+            .as_ref()
+            .and_then(|t| t.select_item.as_ref())
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+        {
+            initial_tab.pending_select_name = Some((item_name, false));
+        }
         let right_pane = TabState::new(2, start_path.clone());
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle);
@@ -704,6 +732,9 @@ impl ChalzFilesApp {
             command_palette: None,
             batch_rename: None,
             duplicate_finder: None,
+            properties_modal: None,
+            properties_modal_gen: 0,
+            pending_properties_rename: None,
             thumb_worker,
             thumb_gen: 1,
             thumb_cache: HashMap::new(),
@@ -726,6 +757,9 @@ impl ChalzFilesApp {
             sort_dismissed_at_pos: None,
             settings_open: false,
             settings_scroll_handle: ScrollHandle::new(),
+            default_fm_status: None,
+            default_fm_busy: false,
+            default_fm_error: None,
             update_state: UpdateUiState::Idle,
             update_check_gen: 0,
             context_menu: None,
@@ -758,6 +792,23 @@ impl ChalzFilesApp {
             app.start_scan_for_tab_id(2, false, cx);
         }
         app.sync_watched_paths();
+        let ipc_app = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                while let Ok(target) = ipc_rx.recv_async().await {
+                    let res = cx.update(|window, app_cx| {
+                        let _ = ipc_app.update(app_cx, |app, cx| {
+                            app.handle_launch_target(target, window, cx);
+                        });
+                        window.activate_window();
+                        app_cx.activate(true);
+                    });
+                    if res.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
         if app.config.check_updates_on_startup {
             cx.spawn(async move |this, cx| {
                 Timer::after(Duration::from_secs(4)).await;
@@ -1655,6 +1706,26 @@ impl ChalzFilesApp {
                     self.reload_recycle_bin_for_id(id, cx);
                 }
                 self.start_sidebar_roots(cx);
+                if let Some((pending_op_id, modal_gen, new_path, new_name, close_on_done)) =
+                    self.pending_properties_rename.take()
+                {
+                    if pending_op_id == op_id {
+                        if close_on_done {
+                            self.close_properties_modal(None, cx);
+                            self.show_status_toast(format!("Renamed to {new_name}"), cx);
+                        } else if self
+                            .properties_modal
+                            .as_ref()
+                            .is_some_and(|pm| pm.generation == modal_gen)
+                        {
+                            self.reload_properties_after_rename(modal_gen, new_path, cx);
+                            self.show_status_toast(format!("Renamed to {new_name}"), cx);
+                        }
+                    } else {
+                        self.pending_properties_rename =
+                            Some((pending_op_id, modal_gen, new_path, new_name, close_on_done));
+                    }
+                }
                 cx.notify();
             }
             FileOpEvent::Cancelled { op_id } => {
@@ -1662,12 +1733,48 @@ impl ChalzFilesApp {
                 if self.active_op.as_ref().is_some_and(|op| op.op_id == op_id) {
                     self.active_op = None;
                 }
+                if let Some((pending_op_id, modal_gen, new_path, new_name, close_on_done)) =
+                    self.pending_properties_rename.take()
+                {
+                    if pending_op_id == op_id {
+                        if let Some(pm) = self
+                            .properties_modal
+                            .as_mut()
+                            .filter(|pm| pm.generation == modal_gen)
+                        {
+                            pm.applying = false;
+                            pm.apply_error = Some("Rename was cancelled".to_string());
+                        }
+                    } else {
+                        self.pending_properties_rename =
+                            Some((pending_op_id, modal_gen, new_path, new_name, close_on_done));
+                    }
+                }
                 cx.notify();
             }
             FileOpEvent::Error { op_id, message } => {
                 self.pending_op_sources.remove(&op_id);
                 if self.active_op.as_ref().is_some_and(|op| op.op_id == op_id) {
                     self.active_op = None;
+                }
+                if let Some((pending_op_id, modal_gen, new_path, new_name, close_on_done)) =
+                    self.pending_properties_rename.take()
+                {
+                    if pending_op_id == op_id {
+                        if let Some(pm) = self
+                            .properties_modal
+                            .as_mut()
+                            .filter(|pm| pm.generation == modal_gen)
+                        {
+                            pm.applying = false;
+                            pm.apply_error = Some(message);
+                            cx.notify();
+                            return;
+                        }
+                    } else {
+                        self.pending_properties_rename =
+                            Some((pending_op_id, modal_gen, new_path, new_name, close_on_done));
+                    }
                 }
                 self.op_error = Some(message);
                 cx.notify();
@@ -2428,13 +2535,107 @@ impl ChalzFilesApp {
         cx.notify();
     }
 
+    pub fn handle_launch_target(
+        &mut self,
+        target: LaunchTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        self.close_custom_shell_menu(cx);
+        self.sort_menu_open = false;
+        self.settings_open = false;
+        self.path_editing = false;
+        self.rename_state = None;
+
+        let select_name = target
+            .select_item
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty());
+
+        let dir_norm = normalize_cmp_path(&target.dir);
+        if let Some(existing_ix) = self
+            .tabs
+            .iter()
+            .position(|t| !t.is_recycle_bin && normalize_cmp_path(&t.path) == dir_norm)
+        {
+            self.switch_tab(existing_ix, cx);
+            if let Some(name) = select_name {
+                let is_grid = self.config.view_mode == ViewMode::Grid;
+                let grid_cols = self.grid_cols(self.last_viewport_w);
+                let sort_col = self.sort_col();
+                let sort_order = self.sort_order();
+                let show_hidden = self.config.show_hidden;
+                let mut selected_now = false;
+                if !self.tab().scan_loading && !self.tab().entries.is_empty() {
+                    let needs_clear = !self.tab().filter_query.is_empty()
+                        && !self.tab().filtered_indices.iter().any(|&idx| {
+                            self.tab().entries[idx as usize]
+                                .name
+                                .as_str()
+                                .eq_ignore_ascii_case(&name)
+                        });
+                    if needs_clear {
+                        let tab = self.tab_mut();
+                        tab.filter_query.clear();
+                        tab.recompute_filter_sort(sort_col, sort_order, show_hidden);
+                        self.filter_input.update(cx, |i, cx| i.set_text("", false, cx));
+                    }
+                    let tab = self.tab_mut();
+                    if let Some((vis_ix, &entry_idx)) =
+                        tab.filtered_indices.iter().enumerate().find(|(_, &idx)| {
+                            tab.entries[idx as usize]
+                                .name
+                                .as_str()
+                                .eq_ignore_ascii_case(&name)
+                        })
+                    {
+                        tab.selected.clear();
+                        tab.selected.insert(entry_idx);
+                        tab.anchor_vis = Some(vis_ix);
+                        tab.focused_vis = Some(vis_ix);
+                        let scroll_ix = if is_grid { vis_ix / grid_cols } else { vis_ix };
+                        tab.scroll_handle
+                            .scroll_to_item(scroll_ix, ScrollStrategy::Center);
+                        selected_now = true;
+                    }
+                }
+                if selected_now {
+                    self.sync_preview_for_selection(cx);
+                } else {
+                    let tab = self.tab_mut();
+                    tab.pending_select_name = Some((name, false));
+                    let tab_id = tab.id;
+                    self.dir_cache.invalidate(&target.dir);
+                    self.start_scan_for_tab_id(tab_id, true, cx);
+                }
+            }
+        } else {
+            self.open_new_tab(Some(target.dir), cx);
+            if let Some(name) = select_name {
+                self.tab_mut().pending_select_name = Some((name, false));
+            }
+        }
+
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
     pub fn toggle_settings(&mut self, cx: &mut Context<Self>) {
         self.settings_open = !self.settings_open;
         self.sort_menu_open = false;
         self.context_menu = None;
         self.close_custom_shell_menu(cx);
+        if self.properties_modal.is_some() {
+            self.close_properties_modal(None, cx);
+        }
         self.rename_state = None;
         self.path_editing = false;
+        if self.settings_open {
+            self.refresh_default_fm_status(cx);
+        }
         cx.notify();
     }
 
@@ -2475,10 +2676,121 @@ impl ChalzFilesApp {
         self.sort_menu_open = false;
         self.context_menu = None;
         self.close_custom_shell_menu(cx);
+        if self.properties_modal.is_some() {
+            self.close_properties_modal(None, cx);
+        }
         self.rename_state = None;
         self.path_editing = false;
         self.settings_scroll_handle.scroll_to_bottom();
+        self.refresh_default_fm_status(cx);
         cx.notify();
+    }
+
+    pub fn refresh_default_fm_status(&mut self, cx: &mut Context<Self>) {
+        let (tx, rx) = flume::bounded(1);
+        let spawned = std::thread::Builder::new()
+            .name("oxidir-default-fm-status".into())
+            .spawn(move || {
+                let _ = tx.send(get_default_file_manager_status());
+            });
+        if spawned.is_err() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            if let Ok(status) = rx.recv_async().await {
+                let _ = this.update(cx, |app, cx| {
+                    if !app.default_fm_busy {
+                        app.default_fm_status = Some(status);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn set_default_file_manager(&mut self, cx: &mut Context<Self>) {
+        if self.default_fm_busy {
+            return;
+        }
+        self.default_fm_busy = true;
+        self.default_fm_error = None;
+        cx.notify();
+
+        let (tx, rx) = flume::bounded(1);
+        let spawned = std::thread::Builder::new()
+            .name("oxidir-default-fm-set".into())
+            .spawn(move || {
+                let _ = tx.send(set_as_default_file_manager());
+            });
+        if let Err(err) = spawned {
+            self.default_fm_busy = false;
+            self.default_fm_error = Some(format!("Could not start registration worker: {err}"));
+            cx.notify();
+            return;
+        }
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv_async().await {
+                let _ = this.update(cx, |app, cx| {
+                    app.default_fm_busy = false;
+                    match res {
+                        Ok(status) => {
+                            app.default_fm_status = Some(status);
+                            app.default_fm_error = None;
+                            app.show_status_toast("OxiDIR set as default file manager", cx);
+                        }
+                        Err(err) => {
+                            app.default_fm_error = Some(err);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn restore_default_file_manager(&mut self, cx: &mut Context<Self>) {
+        if self.default_fm_busy {
+            return;
+        }
+        self.default_fm_busy = true;
+        self.default_fm_error = None;
+        cx.notify();
+
+        let (tx, rx) = flume::bounded(1);
+        let spawned = std::thread::Builder::new()
+            .name("oxidir-default-fm-restore".into())
+            .spawn(move || {
+                let _ = tx.send(restore_windows_explorer_default());
+            });
+        if let Err(err) = spawned {
+            self.default_fm_busy = false;
+            self.default_fm_error = Some(format!("Could not start restore worker: {err}"));
+            cx.notify();
+            return;
+        }
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv_async().await {
+                let _ = this.update(cx, |app, cx| {
+                    app.default_fm_busy = false;
+                    match res {
+                        Ok(status) => {
+                            app.default_fm_status = Some(status);
+                            app.default_fm_error = None;
+                            app.show_status_toast("Restored Windows Explorer as default", cx);
+                        }
+                        Err(err) => {
+                            app.default_fm_error = Some(err);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
@@ -3162,11 +3474,577 @@ impl ChalzFilesApp {
     }
 
     pub fn show_properties_for_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.show_properties_for_paths(vec![path.to_path_buf()], cx);
+    }
+
+    pub fn show_properties_for_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
         self.context_menu = None;
-        if let Err(e) = show_properties_dialog(path) {
-            self.op_error = Some(e);
+        self.close_custom_shell_menu(cx);
+        self.sort_menu_open = false;
+        self.rename_state = None;
+        self.path_editing = false;
+        self.command_palette = None;
+        self.batch_rename = None;
+        if let Some(prev) = self.duplicate_finder.take() {
+            prev.cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some(mut prev_ql) = self.quick_look.take() {
+            self.quick_look_handle.cancel_current();
+            if let Some(img) = prev_ql.image.take() {
+                Self::drop_image_safe(img, cx);
+            }
+        }
+        self.cancel_properties_modal_workers();
+
+        self.properties_modal_gen = self.properties_modal_gen.wrapping_add(1);
+        let gen = self.properties_modal_gen;
+        let t = self.theme;
+        let z = self.zoom_scale();
+        let app_weak = cx.weak_entity();
+
+        let name_input = cx.new(|cx| {
+            let mut inp = ChalzInput::new(cx, "Name...");
+            inp.set_colors(
+                t.text_primary,
+                t.text_muted,
+                t.surface_selected,
+                t.accent_primary,
+            );
+            inp.set_text_size(px(14.0 * z));
+            let w_chg = app_weak.clone();
+            inp.on_change(move |text, cx| {
+                let next = text.to_string();
+                let _ = w_chg.update(cx, |app, cx| {
+                    if let Some(pm) = app
+                        .properties_modal
+                        .as_mut()
+                        .filter(|pm| pm.generation == gen)
+                    {
+                        pm.name_draft = next;
+                        pm.apply_error = None;
+                        cx.notify();
+                    }
+                });
+            });
+            let w_sub = app_weak;
+            inp.on_submit(move |_, window, cx| {
+                let _ = w_sub.update(cx, |app, cx| {
+                    app.apply_properties_modal(true, Some(window), cx);
+                });
+            });
+            inp
+        });
+
+        self.properties_modal = Some(PropertiesModalState {
+            generation: gen,
+            paths: paths.clone(),
+            loading: true,
+            error: None,
+            props: None,
+            name_input,
+            name_draft: String::new(),
+            size_loading: false,
+            size_cancel: Arc::new(AtomicBool::new(false)),
+            size_bytes: 0,
+            size_on_disk_bytes: 0,
+            contains_files: 0,
+            contains_folders: 0,
+            size_skipped_errors: 0,
+            readonly_draft: None,
+            hidden_draft: None,
+            applying: false,
+            apply_error: None,
+            hash_loading: false,
+            hash_cancel: Arc::new(AtomicBool::new(false)),
+            sha256: None,
+            hash_error: None,
+            scroll_handle: ScrollHandle::new(),
+        });
+        cx.notify();
+
+        self.spawn_properties_load(gen, paths, cx);
+    }
+
+    fn cancel_properties_modal_workers(&mut self) {
+        self.pending_properties_rename = None;
+        if let Some(prev) = self.properties_modal.take() {
+            prev.size_cancel.store(true, Ordering::Relaxed);
+            prev.hash_cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn spawn_properties_load(
+        &self,
+        gen: u64,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = load_properties_async(paths);
+        cx.spawn(async move |this, cx| {
+            let Ok(res) = rx.recv_async().await else {
+                return;
+            };
+            let mut size_task: Option<(Vec<PathBuf>, Arc<AtomicBool>)> = None;
+            let _ = this.update(cx, |app, cx| {
+                let Some(pm) = app
+                    .properties_modal
+                    .as_mut()
+                    .filter(|pm| pm.generation == gen)
+                else {
+                    return;
+                };
+                pm.loading = false;
+                match res {
+                    Ok(props) => {
+                        pm.error = None;
+                        pm.size_bytes = props.size_bytes;
+                        pm.size_on_disk_bytes = props.size_on_disk_bytes;
+                        pm.contains_files = props.contains_files;
+                        pm.contains_folders = props.contains_folders;
+                        pm.size_skipped_errors = 0;
+                        pm.readonly_draft = props.readonly;
+                        pm.hidden_draft = props.hidden;
+                        pm.name_draft = props.display_name.clone();
+                        let name_input = pm.name_input.clone();
+                        let display_name = props.display_name.clone();
+                        let can_rename = props.can_rename;
+                        if props.needs_recursive_size {
+                            pm.size_loading = true;
+                            size_task = Some((props.paths.clone(), Arc::clone(&pm.size_cancel)));
+                        } else {
+                            pm.size_loading = false;
+                        }
+                        pm.props = Some(props);
+                        if can_rename {
+                            name_input.update(cx, |inp, cx| {
+                                inp.set_text(display_name, false, cx);
+                            });
+                        }
+                    }
+                    Err(msg) => {
+                        pm.error = Some(msg);
+                        pm.size_loading = false;
+                    }
+                }
+                cx.notify();
+            });
+
+            if let Some((size_paths, size_cancel)) = size_task {
+                let size_rx = compute_properties_size_async(size_paths, size_cancel);
+                while let Ok(ev) = size_rx.recv_async().await {
+                    let mut should_stop = false;
+                    let updated = this.update(cx, |app, cx| {
+                        let Some(pm) = app
+                            .properties_modal
+                            .as_mut()
+                            .filter(|pm| pm.generation == gen)
+                        else {
+                            should_stop = true;
+                            return;
+                        };
+                        match ev {
+                            PropertiesSizeEvent::Progress {
+                                size_bytes,
+                                size_on_disk_bytes,
+                                file_count,
+                                dir_count,
+                            } => {
+                                pm.size_bytes = size_bytes;
+                                pm.size_on_disk_bytes = size_on_disk_bytes;
+                                pm.contains_files = file_count;
+                                pm.contains_folders = dir_count;
+                            }
+                            PropertiesSizeEvent::Complete {
+                                size_bytes,
+                                size_on_disk_bytes,
+                                file_count,
+                                dir_count,
+                                skipped_errors,
+                                skipped_reparse_points: _,
+                            } => {
+                                pm.size_bytes = size_bytes;
+                                pm.size_on_disk_bytes = size_on_disk_bytes;
+                                pm.contains_files = file_count;
+                                pm.contains_folders = dir_count;
+                                pm.size_skipped_errors = skipped_errors;
+                                pm.size_loading = false;
+                                should_stop = true;
+                            }
+                            PropertiesSizeEvent::Error(_) => {
+                                pm.size_loading = false;
+                                should_stop = true;
+                            }
+                        }
+                        cx.notify();
+                    });
+                    if updated.is_err() || should_stop {
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn reload_properties_after_rename(
+        &mut self,
+        gen: u64,
+        new_path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pm) = self
+            .properties_modal
+            .as_mut()
+            .filter(|pm| pm.generation == gen)
+        else {
+            return;
+        };
+        pm.size_cancel.store(true, Ordering::Relaxed);
+        pm.hash_cancel.store(true, Ordering::Relaxed);
+        pm.size_cancel = Arc::new(AtomicBool::new(false));
+        pm.hash_cancel = Arc::new(AtomicBool::new(false));
+        pm.paths = vec![new_path.clone()];
+        pm.applying = false;
+        pm.apply_error = None;
+        pm.hash_loading = false;
+        pm.sha256 = None;
+        pm.hash_error = None;
+        pm.size_loading = false;
+        cx.notify();
+        self.spawn_properties_load(gen, vec![new_path], cx);
+    }
+
+    pub fn close_properties_modal(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        self.properties_modal_gen = self.properties_modal_gen.wrapping_add(1);
+        self.cancel_properties_modal_workers();
+        if let Some(w) = window {
+            w.focus(&self.focus_handle);
+        } else {
+            self.pending_focus = Some(PendingFocus::AppRoot);
         }
         cx.notify();
+    }
+
+    pub fn toggle_properties_readonly(&mut self, cx: &mut Context<Self>) {
+        let Some(pm) = self.properties_modal.as_mut() else {
+            return;
+        };
+        if pm.applying {
+            return;
+        }
+        let initial = pm.props.as_ref().and_then(|p| p.readonly);
+        pm.readonly_draft = cycle_tristate_attr(pm.readonly_draft, initial);
+        pm.apply_error = None;
+        cx.notify();
+    }
+
+    pub fn toggle_properties_hidden(&mut self, cx: &mut Context<Self>) {
+        let Some(pm) = self.properties_modal.as_mut() else {
+            return;
+        };
+        if pm.applying {
+            return;
+        }
+        let initial = pm.props.as_ref().and_then(|p| p.hidden);
+        pm.hidden_draft = cycle_tristate_attr(pm.hidden_draft, initial);
+        pm.apply_error = None;
+        cx.notify();
+    }
+
+    pub fn copy_properties_location(&mut self, cx: &mut Context<Self>) {
+        let Some(loc) = self
+            .properties_modal
+            .as_ref()
+            .and_then(|pm| pm.props.as_ref())
+            .map(|p| p.location.clone())
+        else {
+            return;
+        };
+        self.copy_path_to_clipboard(Path::new(&loc), cx);
+        self.show_status_toast("Copied location to clipboard", cx);
+    }
+
+    pub fn start_properties_sha256(&mut self, cx: &mut Context<Self>) {
+        let Some(pm) = self.properties_modal.as_mut() else {
+            return;
+        };
+        if pm.hash_loading {
+            return;
+        }
+        let Some(path) = pm
+            .props
+            .as_ref()
+            .filter(|p| p.can_hash)
+            .and_then(|p| p.paths.first().cloned())
+        else {
+            return;
+        };
+        pm.hash_cancel.store(true, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        pm.hash_cancel = Arc::clone(&cancel);
+        pm.hash_loading = true;
+        pm.hash_error = None;
+        pm.sha256 = None;
+        let gen = pm.generation;
+        let rx = compute_file_sha256_async(path, cancel);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv_async().await {
+                let _ = this.update(cx, |app, cx| {
+                    let Some(pm) = app
+                        .properties_modal
+                        .as_mut()
+                        .filter(|pm| pm.generation == gen)
+                    else {
+                        return;
+                    };
+                    pm.hash_loading = false;
+                    match res {
+                        Ok(hash) => {
+                            pm.sha256 = Some(hash);
+                            pm.hash_error = None;
+                        }
+                        Err(msg) => {
+                            pm.hash_error = Some(msg);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn copy_properties_sha256(&mut self, cx: &mut Context<Self>) {
+        let Some(hash) = self
+            .properties_modal
+            .as_ref()
+            .and_then(|pm| pm.sha256.clone())
+        else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(hash));
+        self.show_status_toast("Copied SHA-256 to clipboard", cx);
+    }
+
+    pub fn open_legacy_windows_properties(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.properties_modal.as_ref().and_then(|pm| {
+            pm.props
+                .as_ref()
+                .and_then(|p| p.paths.first().cloned())
+                .or_else(|| pm.paths.first().cloned())
+        }) else {
+            return;
+        };
+        if let Err(err) = show_properties_dialog(&path) {
+            if let Some(pm) = self.properties_modal.as_mut() {
+                pm.apply_error = Some(err);
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn apply_properties_modal(
+        &mut self,
+        close_on_done: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let (
+            gen,
+            applying,
+            props,
+            name_draft,
+            readonly_draft,
+            hidden_draft,
+        ) = {
+            let Some(pm) = self.properties_modal.as_ref() else {
+                return;
+            };
+            let Some(props) = pm.props.clone() else {
+                if close_on_done {
+                    self.close_properties_modal(window, cx);
+                }
+                return;
+            };
+            (
+                pm.generation,
+                pm.applying,
+                props,
+                pm.name_draft.clone(),
+                pm.readonly_draft,
+                pm.hidden_draft,
+            )
+        };
+        if applying {
+            return;
+        }
+
+        let name_changed = props.can_rename && name_draft != props.display_name;
+        let readonly_changed =
+            props.can_edit_attributes && readonly_draft != props.readonly;
+        let hidden_changed = props.can_edit_attributes && hidden_draft != props.hidden;
+        let attrs_changed = readonly_changed || hidden_changed;
+
+        if !name_changed && !attrs_changed {
+            if close_on_done {
+                self.close_properties_modal(window, cx);
+            }
+            return;
+        }
+
+        if name_changed {
+            if let Err(err) = validate_file_name(&name_draft) {
+                if let Some(pm) = self.properties_modal.as_mut() {
+                    pm.apply_error = Some(err);
+                    cx.notify();
+                }
+                return;
+            }
+        }
+
+        if let Some(pm) = self.properties_modal.as_mut() {
+            pm.applying = true;
+            pm.apply_error = None;
+        }
+        cx.notify();
+
+        if attrs_changed {
+            let update = AttributeUpdate {
+                readonly: readonly_changed.then_some(readonly_draft).flatten(),
+                hidden: hidden_changed.then_some(hidden_draft).flatten(),
+            };
+            let attr_paths = props.paths.clone();
+            let rename_target = name_changed.then(|| (props.paths[0].clone(), name_draft));
+            let rx = apply_attributes_async(attr_paths.clone(), update);
+            cx.spawn(async move |this, cx| {
+                let Ok(res) = rx.recv_async().await else {
+                    return;
+                };
+                let _ = this.update(cx, |app, cx| {
+                    match res {
+                        Ok(_) => {
+                            app.refresh_folders_for_paths(&attr_paths, cx);
+                            if let Some(pm) = app
+                                .properties_modal
+                                .as_mut()
+                                .filter(|pm| pm.generation == gen)
+                            {
+                                if let Some(p) = pm.props.as_mut() {
+                                    if readonly_changed {
+                                        p.readonly = readonly_draft;
+                                    }
+                                    if hidden_changed {
+                                        p.hidden = hidden_draft;
+                                    }
+                                }
+                                if let Some((old_path, new_name)) = rename_target {
+                                    app.submit_properties_rename(
+                                        gen,
+                                        old_path,
+                                        new_name,
+                                        close_on_done,
+                                        cx,
+                                    );
+                                } else if close_on_done {
+                                    app.close_properties_modal(None, cx);
+                                    app.show_status_toast("Properties updated", cx);
+                                } else {
+                                    pm.applying = false;
+                                    app.show_status_toast("Properties updated", cx);
+                                    cx.notify();
+                                }
+                            }
+                        }
+                        Err(msg) => {
+                            if let Some(pm) = app
+                                .properties_modal
+                                .as_mut()
+                                .filter(|pm| pm.generation == gen)
+                            {
+                                pm.applying = false;
+                                pm.apply_error = Some(msg);
+                                cx.notify();
+                            }
+                        }
+                    }
+                });
+            })
+            .detach();
+        } else if name_changed {
+            self.submit_properties_rename(
+                gen,
+                props.paths[0].clone(),
+                name_draft,
+                close_on_done,
+                cx,
+            );
+        }
+    }
+
+    fn submit_properties_rename(
+        &mut self,
+        modal_gen: u64,
+        old_path: PathBuf,
+        new_name: String,
+        close_on_done: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let new_path = old_path
+            .parent()
+            .map(|p| p.join(&new_name))
+            .unwrap_or_else(|| PathBuf::from(&new_name));
+        if let Some(parent) = old_path.parent() {
+            let parent_norm = normalize_cmp_path(parent);
+            if !self.tab().is_recycle_bin
+                && normalize_cmp_path(&self.tab().path) == parent_norm
+            {
+                self.tab_mut().pending_select_name = Some((new_name.clone(), false));
+            } else if self.config.split_open
+                && !self.right_pane.is_recycle_bin
+                && normalize_cmp_path(&self.right_pane.path) == parent_norm
+            {
+                self.right_pane.pending_select_name = Some((new_name.clone(), false));
+            }
+        }
+        let op_id = self.submit_file_op(FileOpRequest::Rename {
+            path: old_path,
+            new_name: new_name.clone(),
+        });
+        self.pending_properties_rename =
+            Some((op_id, modal_gen, new_path, new_name, close_on_done));
+        cx.notify();
+    }
+
+    fn refresh_folders_for_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        self.watcher.suppress_for(Duration::from_millis(400));
+        let mut parent_norms = HashSet::new();
+        for p in paths {
+            self.dir_cache.invalidate_tree(p);
+            if let Some(parent) = p.parent() {
+                self.dir_cache.invalidate(parent);
+                parent_norms.insert(normalize_cmp_path(parent));
+            }
+        }
+        let mut to_rescan = Vec::new();
+        for tab in &self.tabs {
+            if !tab.is_recycle_bin && parent_norms.contains(&normalize_cmp_path(&tab.path)) {
+                to_rescan.push(tab.id);
+            }
+        }
+        if !self.right_pane.is_recycle_bin
+            && parent_norms.contains(&normalize_cmp_path(&self.right_pane.path))
+            && !to_rescan.contains(&self.right_pane.id)
+        {
+            to_rescan.push(self.right_pane.id);
+        }
+        for id in to_rescan {
+            self.start_scan_for_tab_id(id, true, cx);
+        }
     }
 
     pub fn set_wallpaper_from_path(&mut self, path: &Path, cx: &mut Context<Self>) {
@@ -3298,6 +4176,11 @@ impl ChalzFilesApp {
                 || br.prefix_input.focus_handle(cx).is_focused(window)
                 || br.suffix_input.focus_handle(cx).is_focused(window)
             {
+                return true;
+            }
+        }
+        if let Some(pm) = self.properties_modal.as_ref() {
+            if pm.name_input.focus_handle(cx).is_focused(window) {
                 return true;
             }
         }
@@ -3662,6 +4545,9 @@ impl ChalzFilesApp {
         }
         self.context_menu = None;
         self.close_custom_shell_menu(cx);
+        if self.properties_modal.is_some() {
+            self.close_properties_modal(None, cx);
+        }
         self.sort_menu_open = false;
         self.path_editing = false;
         self.rename_state = None;
@@ -4051,6 +4937,9 @@ impl ChalzFilesApp {
     ) {
         self.context_menu = None;
         self.close_custom_shell_menu(cx);
+        if self.properties_modal.is_some() {
+            self.close_properties_modal(None, cx);
+        }
         self.sort_menu_open = false;
         let tab = self.pane(pane);
         if tab.is_recycle_bin {
@@ -4261,6 +5150,9 @@ impl ChalzFilesApp {
     pub fn open_duplicate_finder_in_pane(&mut self, pane: PaneId, cx: &mut Context<Self>) {
         self.context_menu = None;
         self.close_custom_shell_menu(cx);
+        if self.properties_modal.is_some() {
+            self.close_properties_modal(None, cx);
+        }
         self.sort_menu_open = false;
         if let Some(prev) = self.duplicate_finder.take() {
             prev.cancel.store(true, Ordering::Relaxed);
@@ -4466,8 +5358,12 @@ impl ChalzFilesApp {
         self.toggle_preview_pane(cx);
     }
 
-    fn on_select_all(&mut self, _: &SelectAllItems, _: &mut Window, cx: &mut Context<Self>) {
-        if self.custom_shell_menu.is_some() {
+    fn on_select_all(&mut self, _: &SelectAllItems, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_text_input_focused(window, cx)
+            || self.properties_modal.is_some()
+            || self.custom_shell_menu.is_some()
+        {
+            cx.propagate();
             return;
         }
         if self.tab().is_recycle_bin {
@@ -4483,15 +5379,25 @@ impl ChalzFilesApp {
         }
     }
 
-    fn on_copy_items(&mut self, _: &CopyItems, _: &mut Window, cx: &mut Context<Self>) {
-        if self.custom_shell_menu.is_some() || self.tab().is_recycle_bin {
+    fn on_copy_items(&mut self, _: &CopyItems, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_text_input_focused(window, cx)
+            || self.properties_modal.is_some()
+            || self.custom_shell_menu.is_some()
+            || self.tab().is_recycle_bin
+        {
+            cx.propagate();
             return;
         }
         self.copy_selected(false, cx);
     }
 
-    fn on_copy_as_path(&mut self, _: &CopyAsPath, _: &mut Window, cx: &mut Context<Self>) {
-        if self.custom_shell_menu.is_some() || self.tab().is_recycle_bin {
+    fn on_copy_as_path(&mut self, _: &CopyAsPath, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_text_input_focused(window, cx)
+            || self.properties_modal.is_some()
+            || self.custom_shell_menu.is_some()
+            || self.tab().is_recycle_bin
+        {
+            cx.propagate();
             return;
         }
         let paths = self.selected_paths();
@@ -4503,37 +5409,56 @@ impl ChalzFilesApp {
         }
     }
 
-    fn on_cut_items(&mut self, _: &CutItems, _: &mut Window, cx: &mut Context<Self>) {
-        if self.custom_shell_menu.is_some() || self.tab().is_recycle_bin {
+    fn on_cut_items(&mut self, _: &CutItems, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_text_input_focused(window, cx)
+            || self.properties_modal.is_some()
+            || self.custom_shell_menu.is_some()
+            || self.tab().is_recycle_bin
+        {
+            cx.propagate();
             return;
         }
         self.copy_selected(true, cx);
     }
 
-    fn on_paste_items(&mut self, _: &PasteItems, _: &mut Window, cx: &mut Context<Self>) {
-        if self.custom_shell_menu.is_some() || self.tab().is_recycle_bin {
+    fn on_paste_items(&mut self, _: &PasteItems, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_text_input_focused(window, cx)
+            || self.properties_modal.is_some()
+            || self.custom_shell_menu.is_some()
+            || self.tab().is_recycle_bin
+        {
+            cx.propagate();
             return;
         }
         self.paste_into_current(cx);
     }
 
-    fn on_new_folder(&mut self, _: &NewFolder, _: &mut Window, cx: &mut Context<Self>) {
-        if self.custom_shell_menu.is_some() || self.tab().is_recycle_bin {
+    fn on_new_folder(&mut self, _: &NewFolder, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_text_input_focused(window, cx)
+            || self.properties_modal.is_some()
+            || self.custom_shell_menu.is_some()
+            || self.tab().is_recycle_bin
+        {
+            cx.propagate();
             return;
         }
         self.create_new_folder(cx);
     }
 
     fn on_show_properties(&mut self, _: &ShowProperties, _: &mut Window, cx: &mut Context<Self>) {
-        if self.custom_shell_menu.is_some() || self.tab().is_recycle_bin {
+        if self.properties_modal.is_some()
+            || self.custom_shell_menu.is_some()
+            || self.tab().is_recycle_bin
+        {
             return;
         }
-        let target = self
-            .selected_paths()
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| self.tab().path.clone());
-        self.show_properties_for_path(&target, cx);
+        let selected = self.selected_paths();
+        let targets = if selected.is_empty() {
+            vec![self.tab().path.clone()]
+        } else {
+            selected
+        };
+        self.show_properties_for_paths(targets, cx);
     }
 
     fn on_nav_back(&mut self, _: &NavBack, _: &mut Window, cx: &mut Context<Self>) {
@@ -4541,6 +5466,7 @@ impl ChalzFilesApp {
             || self.batch_rename.is_some()
             || self.duplicate_finder.is_some()
             || self.quick_look.is_some()
+            || self.properties_modal.is_some()
             || self.custom_shell_menu.is_some()
         {
             return;
@@ -4553,6 +5479,7 @@ impl ChalzFilesApp {
             || self.batch_rename.is_some()
             || self.duplicate_finder.is_some()
             || self.quick_look.is_some()
+            || self.properties_modal.is_some()
             || self.custom_shell_menu.is_some()
         {
             return;
@@ -4565,6 +5492,7 @@ impl ChalzFilesApp {
             || self.batch_rename.is_some()
             || self.duplicate_finder.is_some()
             || self.quick_look.is_some()
+            || self.properties_modal.is_some()
             || self.custom_shell_menu.is_some()
         {
             return;
@@ -4580,6 +5508,7 @@ impl ChalzFilesApp {
             || self.batch_rename.is_some()
             || self.duplicate_finder.is_some()
             || self.quick_look.is_some()
+            || self.properties_modal.is_some()
             || self.custom_shell_menu.is_some()
         {
             return;
@@ -4596,19 +5525,22 @@ impl ChalzFilesApp {
     }
 
     fn on_refresh_tab(&mut self, _: &RefreshTab, _: &mut Window, cx: &mut Context<Self>) {
-        if self.custom_shell_menu.is_some() {
+        if self.properties_modal.is_some() || self.custom_shell_menu.is_some() {
             return;
         }
         self.refresh_current(cx);
     }
 
-    fn on_delete_items(&mut self, _: &DeleteItems, _: &mut Window, cx: &mut Context<Self>) {
-        if self.command_palette.is_some()
+    fn on_delete_items(&mut self, _: &DeleteItems, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_text_input_focused(window, cx)
+            || self.command_palette.is_some()
             || self.batch_rename.is_some()
             || self.duplicate_finder.is_some()
             || self.quick_look.is_some()
+            || self.properties_modal.is_some()
             || self.custom_shell_menu.is_some()
         {
+            cx.propagate();
             return;
         }
         if self.tab().is_recycle_bin {
@@ -4618,6 +5550,10 @@ impl ChalzFilesApp {
     }
 
     fn on_open_selected(&mut self, _: &OpenSelected, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_text_input_focused(window, cx) {
+            cx.propagate();
+            return;
+        }
         if let Some(ql) = self.quick_look.as_ref() {
             let pane = ql.pane;
             let path = ql.path.clone();
@@ -4635,6 +5571,7 @@ impl ChalzFilesApp {
         if self.command_palette.is_some()
             || self.batch_rename.is_some()
             || self.duplicate_finder.is_some()
+            || self.properties_modal.is_some()
             || self.custom_shell_menu.is_some()
         {
             return;
@@ -4662,6 +5599,7 @@ impl ChalzFilesApp {
         }
         if self.batch_rename.is_some()
             || self.duplicate_finder.is_some()
+            || self.properties_modal.is_some()
             || self.custom_shell_menu.is_some()
         {
             return;
@@ -4696,6 +5634,7 @@ impl ChalzFilesApp {
         }
         if self.batch_rename.is_some()
             || self.duplicate_finder.is_some()
+            || self.properties_modal.is_some()
             || self.custom_shell_menu.is_some()
         {
             return;
@@ -4731,6 +5670,7 @@ impl ChalzFilesApp {
         if self.command_palette.is_some()
             || self.batch_rename.is_some()
             || self.duplicate_finder.is_some()
+            || self.properties_modal.is_some()
             || self.custom_shell_menu.is_some()
         {
             return;
@@ -4756,6 +5696,7 @@ impl ChalzFilesApp {
         if self.command_palette.is_some()
             || self.batch_rename.is_some()
             || self.duplicate_finder.is_some()
+            || self.properties_modal.is_some()
             || self.custom_shell_menu.is_some()
         {
             return;
@@ -4779,6 +5720,7 @@ impl ChalzFilesApp {
             || self.command_palette.is_some()
             || self.batch_rename.is_some()
             || self.duplicate_finder.is_some()
+            || self.properties_modal.is_some()
             || self.custom_shell_menu.is_some()
             || self.settings_open
             || self.path_editing
@@ -4804,6 +5746,7 @@ impl ChalzFilesApp {
             || self.batch_rename.is_some()
             || self.duplicate_finder.is_some()
             || self.quick_look.is_some()
+            || self.properties_modal.is_some()
             || self.custom_shell_menu.is_some()
         {
             return;
@@ -4821,6 +5764,7 @@ impl ChalzFilesApp {
             || self.batch_rename.is_some()
             || self.duplicate_finder.is_some()
             || self.quick_look.is_some()
+            || self.properties_modal.is_some()
             || self.custom_shell_menu.is_some()
         {
             return;
@@ -4842,6 +5786,7 @@ impl ChalzFilesApp {
         if self.batch_rename.is_some()
             || self.duplicate_finder.is_some()
             || self.quick_look.is_some()
+            || self.properties_modal.is_some()
             || self.custom_shell_menu.is_some()
         {
             return;
@@ -4866,6 +5811,7 @@ impl ChalzFilesApp {
         if self.batch_rename.is_some()
             || self.duplicate_finder.is_some()
             || self.quick_look.is_some()
+            || self.properties_modal.is_some()
             || self.custom_shell_menu.is_some()
         {
             return;
@@ -4897,6 +5843,10 @@ impl ChalzFilesApp {
         }
         if self.duplicate_finder.is_some() {
             self.close_duplicate_finder(Some(window), cx);
+            return;
+        }
+        if self.properties_modal.is_some() {
+            self.close_properties_modal(Some(window), cx);
             return;
         }
         let mut changed = false;
@@ -5112,6 +6062,7 @@ impl ChalzFilesApp {
             || self.batch_rename.is_some()
             || self.duplicate_finder.is_some()
             || self.quick_look.is_some()
+            || self.properties_modal.is_some()
             || self.custom_shell_menu.is_some()
             || self.rename_state.is_some()
             || self.path_editing
@@ -5128,6 +6079,7 @@ impl ChalzFilesApp {
             || self.batch_rename.is_some()
             || self.duplicate_finder.is_some()
             || self.quick_look.is_some()
+            || self.properties_modal.is_some()
             || self.custom_shell_menu.is_some()
             || self.rename_state.is_some()
             || self.path_editing
@@ -5432,6 +6384,11 @@ impl ChalzFilesApp {
                     }
                 });
             }
+            Ok(ShellMenuOutcome::ShowProperties(paths)) => {
+                let _ = this.update(cx, |app, cx| {
+                    app.show_properties_for_paths(paths, cx);
+                });
+            }
             Ok(ShellMenuOutcome::Cancelled) => {}
             Ok(ShellMenuOutcome::Busy) => {
                 let _ = this.update(cx, |app, cx| {
@@ -5601,6 +6558,7 @@ impl ChalzFilesApp {
             || self.batch_rename.is_some()
             || self.duplicate_finder.is_some()
             || self.quick_look.is_some()
+            || self.properties_modal.is_some()
             || self.rename_state.is_some()
             || self.path_editing
         {
@@ -5712,6 +6670,7 @@ impl Render for ChalzFilesApp {
         let show_quick_look = self.quick_look.is_some();
         let show_batch_rename = self.batch_rename.is_some();
         let show_duplicate_finder = self.duplicate_finder.is_some();
+        let show_properties_modal = self.properties_modal.is_some();
         let show_command_palette = self.command_palette.is_some();
 
         div()
@@ -5844,9 +6803,26 @@ impl Render for ChalzFilesApp {
             .when(show_duplicate_finder, |el| {
                 el.child(render_duplicate_finder_modal(self, window, cx))
             })
+            .when(show_properties_modal, |el| {
+                el.child(render_properties_modal(self, window, cx))
+            })
             .when(show_command_palette, |el| {
                 el.child(render_command_palette_modal(self, window, cx))
             })
+    }
+}
+
+fn cycle_tristate_attr(current: Option<bool>, initial: Option<bool>) -> Option<bool> {
+    match current {
+        None => Some(true),
+        Some(true) => Some(false),
+        Some(false) => {
+            if initial.is_none() {
+                None
+            } else {
+                Some(true)
+            }
+        }
     }
 }
 

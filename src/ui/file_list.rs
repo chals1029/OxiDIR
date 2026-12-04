@@ -2666,7 +2666,14 @@ pub fn render_context_menu(
                 z,
                 t,
                 cx.listener(move |this, _, _, cx| {
-                    this.show_properties_for_path(&path_props, cx);
+                    let mut paths = this.selected_paths_in_pane(pane);
+                    if !paths
+                        .iter()
+                        .any(|p| normalize_cmp_path(p) == normalize_cmp_path(&path_props))
+                    {
+                        paths = vec![path_props.clone()];
+                    }
+                    this.show_properties_for_paths(paths, cx);
                 }),
             ));
 
