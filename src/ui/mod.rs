@@ -33,6 +33,7 @@ use oxidir::fs::{
     open_item, open_with_dialog_async, preview_batch_rename, restore_recycle_items_async,
     run_redo_step_async, run_undo_step_async, same_volume, set_desktop_wallpaper_async,
     show_properties_dialog, show_shell_context_menu_async, start_ole_drag_out,
+    sync_win32_menu_theme,
     unique_extract_subfolder, unique_zip_dest, validate_file_name,
 };
 use gpui::{
@@ -536,6 +537,7 @@ pub struct ChalzFilesApp {
 impl ChalzFilesApp {
     pub fn new(config: AppConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let theme = ThemeColors::for_theme(config.theme);
+        sync_win32_menu_theme(!theme.is_light);
         let start_path = config.resolve_start_path();
         let zoom_scale = (config.zoom_percent.clamp(ZOOM_MIN, 125) as f32) / 100.0;
         window.set_rem_size(px(16.0 * zoom_scale));
@@ -829,6 +831,7 @@ impl ChalzFilesApp {
         }
         self.config.theme = theme;
         self.theme = ThemeColors::for_theme(theme);
+        sync_win32_menu_theme(!self.theme.is_light);
         window.set_background_appearance(window_background(theme));
         let t = self.theme;
         for input in [&self.path_input, &self.filter_input, &self.rename_input] {
@@ -5138,6 +5141,7 @@ impl ChalzFilesApp {
             )
         });
 
+        let dark_mode = !self.theme.is_light;
         let pane_dir = self.pane(pane).path.clone();
         let (affected_dir, req) = match target {
             ShellMenuTarget::AutoSelection => {
@@ -5149,6 +5153,7 @@ impl ChalzFilesApp {
                             paths: selected,
                             screen_pos,
                             extended_verbs,
+                            dark_mode,
                         },
                     )
                 } else {
@@ -5158,6 +5163,7 @@ impl ChalzFilesApp {
                             dir: pane_dir,
                             screen_pos,
                             extended_verbs,
+                            dark_mode,
                         },
                     )
                 }
@@ -5170,6 +5176,7 @@ impl ChalzFilesApp {
                             dir: pane_dir,
                             screen_pos,
                             extended_verbs,
+                            dark_mode,
                         },
                     )
                 } else {
@@ -5183,6 +5190,7 @@ impl ChalzFilesApp {
                             paths,
                             screen_pos,
                             extended_verbs,
+                            dark_mode,
                         },
                     )
                 }
@@ -5193,6 +5201,7 @@ impl ChalzFilesApp {
                     dir,
                     screen_pos,
                     extended_verbs,
+                    dark_mode,
                 },
             ),
         };

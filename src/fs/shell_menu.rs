@@ -1,19 +1,22 @@
 //! Native Windows Explorer context menu (`IContextMenu`) on a dedicated STA thread.
 
-use std::mem::ManuallyDrop;
+use std::mem::{size_of, ManuallyDrop};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Once;
+use std::sync::{Once, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows::core::{w, Interface, PCSTR, PCWSTR};
+use windows::core::{w, BOOL, Interface, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{
-    GetLastError, SetLastError, ERROR_CANCELLED, ERROR_SUCCESS, HINSTANCE, HWND, LPARAM, LRESULT,
-    POINT, WPARAM,
+    GetLastError, SetLastError, ERROR_CANCELLED, ERROR_SUCCESS, HINSTANCE, HMODULE, HWND, LPARAM,
+    LRESULT, POINT, WPARAM,
 };
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::System::Com::IBindCtx;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{
+    GetModuleHandleW, GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 use windows::Win32::System::Registry::{RegCloseKey, RegOpenKeyExW, HKEY, HKEY_CLASSES_ROOT, KEY_READ};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
@@ -38,9 +41,9 @@ use super::ole_drag::{strip_verbatim_for_shell, OleGuard, PidlVec};
 #[derive(Debug, Clone)]
 pub enum ShellMenuRequest {
     /// Menu for one or more items that share a parent folder.
-    Items { paths: Vec<PathBuf>, screen_pos: Option<(i32, i32)>, extended_verbs: bool },
+    Items { paths: Vec<PathBuf>, screen_pos: Option<(i32, i32)>, extended_verbs: bool, dark_mode: bool },
     /// Menu for the empty area of a folder (View, Sort, New, Paste, ...).
-    FolderBackground { dir: PathBuf, screen_pos: Option<(i32, i32)>, extended_verbs: bool },
+    FolderBackground { dir: PathBuf, screen_pos: Option<(i32, i32)>, extended_verbs: bool, dark_mode: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +60,96 @@ const OWNER_CLASS: PCWSTR = w!("ChalzShellMenuOwner");
 
 static SHELL_MENU_OPEN: AtomicBool = AtomicBool::new(false);
 static REGISTER_OWNER_CLASS: Once = Once::new();
+static UXTHEME_MODULE: OnceLock<usize> = OnceLock::new();
+static WINDOWS_BUILD: OnceLock<u32> = OnceLock::new();
+
+fn windows_build_number() -> u32 {
+    *WINDOWS_BUILD.get_or_init(|| {
+        // SAFETY: ntdll.dll is always loaded in every Win32 process; RtlGetNtVersionNumbers writes 3 u32s.
+        unsafe {
+            let Ok(ntdll) = GetModuleHandleW(w!("ntdll.dll")) else {
+                return 0;
+            };
+            let Some(proc) = GetProcAddress(ntdll, PCSTR(c"RtlGetNtVersionNumbers".as_ptr().cast())) else {
+                return 0;
+            };
+            let get_ver: unsafe extern "system" fn(*mut u32, *mut u32, *mut u32) =
+                std::mem::transmute(proc);
+            let (mut major, mut minor, mut build) = (0u32, 0u32, 0u32);
+            get_ver(&mut major, &mut minor, &mut build);
+            if major >= 10 { build & 0xFFFF } else { 0 }
+        }
+    })
+}
+
+fn uxtheme_module() -> Option<HMODULE> {
+    let raw = *UXTHEME_MODULE.get_or_init(|| {
+        // SAFETY: System32-only load avoids DLL hijacking; the loaded handle stays valid for process lifetime.
+        unsafe {
+            LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+                .map(|m| m.0 as usize)
+                .unwrap_or(0)
+        }
+    });
+    (raw != 0).then_some(HMODULE(raw as *mut _))
+}
+
+/// Syncs Win32 native popup menu theming (`TrackPopupMenuEx` / `IContextMenu`) with OxiDIR's
+/// active light or dark theme on Windows 10 (1809+) and Windows 11. Safe no-op on older builds.
+pub fn sync_win32_menu_theme(dark_mode: bool) {
+    let build = windows_build_number();
+    if build < 17763 {
+        return;
+    }
+    let Some(uxtheme) = uxtheme_module() else {
+        return;
+    };
+    // SAFETY: uxtheme ordinals #135 and #136 are gated by Windows build number (1903+ vs 1809).
+    unsafe {
+        if let Some(proc) = GetProcAddress(uxtheme, PCSTR(135usize as *const u8)) {
+            if build >= 18362 {
+                // SetPreferredAppMode: 2 = ForceDark, 3 = ForceLight
+                let set_preferred_app_mode: unsafe extern "system" fn(i32) -> i32 =
+                    std::mem::transmute(proc);
+                let _ = set_preferred_app_mode(if dark_mode { 2 } else { 3 });
+            } else {
+                // Windows 10 1809: AllowDarkModeForApp(bool) -> bool (native 1-byte C++ bool)
+                let allow_dark_app: unsafe extern "system" fn(bool) -> bool =
+                    std::mem::transmute(proc);
+                let _ = allow_dark_app(dark_mode);
+            }
+        }
+        if let Some(proc) = GetProcAddress(uxtheme, PCSTR(136usize as *const u8)) {
+            let flush_menu_themes: unsafe extern "system" fn() = std::mem::transmute(proc);
+            flush_menu_themes();
+        }
+    }
+}
+
+fn apply_owner_window_theme(hwnd: HWND, dark_mode: bool) {
+    let build = windows_build_number();
+    if build < 17763 {
+        return;
+    }
+    // SAFETY: `hwnd` is a live window owned by this thread; `dark` is a valid stack BOOL.
+    unsafe {
+        if let Some(uxtheme) = uxtheme_module() {
+            if let Some(proc) = GetProcAddress(uxtheme, PCSTR(133usize as *const u8)) {
+                // AllowDarkModeForWindow(HWND, bool) -> bool (native 1-byte C++ bool)
+                let allow_dark_win: unsafe extern "system" fn(HWND, bool) -> bool =
+                    std::mem::transmute(proc);
+                let _ = allow_dark_win(hwnd, dark_mode);
+            }
+        }
+        let dark = BOOL::from(dark_mode);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&dark as *const BOOL).cast(),
+            size_of::<BOOL>() as u32,
+        );
+    }
+}
 
 struct OpenFlagReset;
 
@@ -104,7 +197,9 @@ fn run_shell_menu(req: &ShellMenuRequest, invoking_window: HWND) -> Result<Shell
         }
     };
 
+    sync_win32_menu_theme(req.dark_mode());
     let owner = OwnerWindow::create(x, y)?;
+    apply_owner_window_theme(owner.hwnd, req.dark_mode());
     let bound = bind_context_menu(req, owner.hwnd)?;
     let popup = PopupMenu::create()?;
     populate_menu(&bound.menu, popup.0, req.extended_verbs())?;
@@ -199,6 +294,13 @@ impl ShellMenuRequest {
         match self {
             ShellMenuRequest::Items { extended_verbs, .. }
             | ShellMenuRequest::FolderBackground { extended_verbs, .. } => *extended_verbs,
+        }
+    }
+
+    fn dark_mode(&self) -> bool {
+        match self {
+            ShellMenuRequest::Items { dark_mode, .. }
+            | ShellMenuRequest::FolderBackground { dark_mode, .. } => *dark_mode,
         }
     }
 }
@@ -513,14 +615,25 @@ mod tests {
                     paths: vec![a.clone(), std::env::temp_dir()],
                     screen_pos: None,
                     extended_verbs: false,
+                    dark_mode: true,
                 };
                 assert!(bind_context_menu(&mixed, owner.hwnd).is_err(), "items from different folders are rejected");
 
                 for paths in [vec![a.clone()], vec![dir.clone()], vec![a.canonicalize().unwrap(), b]] {
-                    let req = ShellMenuRequest::Items { paths, screen_pos: None, extended_verbs: true };
+                    let req = ShellMenuRequest::Items {
+                        paths,
+                        screen_pos: None,
+                        extended_verbs: true,
+                        dark_mode: true,
+                    };
                     assert!(menu_item_count(&req, owner.hwnd) > 0, "{req:?}");
                 }
-                let req = ShellMenuRequest::FolderBackground { dir, screen_pos: None, extended_verbs: false };
+                let req = ShellMenuRequest::FolderBackground {
+                    dir,
+                    screen_pos: None,
+                    extended_verbs: false,
+                    dark_mode: true,
+                };
                 assert!(menu_item_count(&req, owner.hwnd) > 0, "{req:?}");
             })
             .unwrap()
@@ -544,10 +657,26 @@ mod tests {
                 paths: vec![dir.clone()],
                 screen_pos: None,
                 extended_verbs: false,
+                dark_mode: true,
             };
-            let background = ShellMenuRequest::FolderBackground { dir, screen_pos: None, extended_verbs: false };
+            let background = ShellMenuRequest::FolderBackground {
+                dir,
+                screen_pos: None,
+                extended_verbs: false,
+                dark_mode: true,
+            };
             assert!(menu_item_count(&item, owner.hwnd) > 0, "{item:?}");
             assert!(menu_item_count(&background, owner.hwnd) > 0, "{background:?}");
         }
+    }
+
+    #[test]
+    fn test_sync_win32_menu_theme_toggles_cleanly() {
+        sync_win32_menu_theme(true);
+        let owner = OwnerWindow::create(0, 0).unwrap();
+        apply_owner_window_theme(owner.hwnd, true);
+        apply_owner_window_theme(owner.hwnd, false);
+        sync_win32_menu_theme(false);
+        sync_win32_menu_theme(true);
     }
 }
