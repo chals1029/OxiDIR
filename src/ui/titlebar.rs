@@ -40,7 +40,6 @@ pub fn render_titlebar(
         .w_full()
         .h(px((40.0 * z).round()))
         .bg(rgba(0x00000000))
-        .pt(px(2.0))
         .pl(px((8.0 * z).round()))
         .child(
             div()
@@ -279,7 +278,7 @@ pub fn render_titlebar(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .w(px((44.0 * z).round()))
+                        .w(px((46.0 * z).round()))
                         .h_full()
                         .cursor_pointer()
                         .hover(move |s| s.bg(t.surface_hover))
@@ -300,7 +299,7 @@ pub fn render_titlebar(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .w(px((44.0 * z).round()))
+                        .w(px((46.0 * z).round()))
                         .h_full()
                         .cursor_pointer()
                         .hover(move |s| s.bg(t.surface_hover))
@@ -323,11 +322,13 @@ pub fn render_titlebar(
                 .child(
                     div()
                         .id("win-close")
+                        .group("win-close")
                         .flex()
                         .items_center()
                         .justify_center()
-                        .w(px((44.0 * z).round()))
+                        .w(px((46.0 * z).round()))
                         .h_full()
+                        .when(!is_maximized, |el| el.rounded_tr(px(8.0)))
                         .cursor_pointer()
                         .hover(move |s| s.bg(t.close_hover_bg))
                         .active(|s| s.opacity(0.86))
@@ -340,7 +341,8 @@ pub fn render_titlebar(
                             svg()
                                 .path("icons/close.svg")
                                 .size(px(12.0 * z))
-                                .text_color(t.text_secondary),
+                                .text_color(t.text_secondary)
+                                .group_hover("win-close", |s| s.text_color(rgba(0xFFFFFFFF))),
                         ),
                 ),
         )

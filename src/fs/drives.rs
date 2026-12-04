@@ -1,28 +1,43 @@
-//! Sidebar roots (known folders + logical drives) and shell launch helpers.
+//! Sidebar roots, portable devices, device changes, and shell launch helpers.
 
+use std::cell::Cell;
+use std::collections::HashSet;
 use std::ffi::OsString;
+use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context};
 use compact_str::{format_compact, CompactString};
-use windows::core::{GUID, HRESULT, PCWSTR};
-use windows::Win32::Foundation::ERROR_CANCELLED;
+use windows::core::{w, GUID, HRESULT, PCWSTR};
+use windows::Win32::Foundation::{ERROR_CANCELLED, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW, GetVolumePathNameW,
 };
-use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Com::{CoTaskMemFree, IBindCtx};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemServices::{SFGAO_FILESYSTEM, SFGAO_FOLDER};
 use windows::Win32::UI::Shell::{
-    FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures,
-    FOLDERID_Profile, FOLDERID_SkyDrive, FOLDERID_Videos, SHGetKnownFolderPath, SHObjectProperties,
-    SHOpenWithDialog, ShellExecuteW, KF_FLAG_DEFAULT, OAIF_EXEC, OPENASINFO, SHOP_FILEPATH,
+    IEnumShellItems, IShellItem, SHGetKnownFolderItem, SHGetKnownFolderPath, SHObjectProperties,
+    SHOpenWithDialog, ShellExecuteW, BHID_EnumItems, FOLDERID_ComputerFolder, FOLDERID_Desktop,
+    FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Profile,
+    FOLDERID_SkyDrive, FOLDERID_Videos, FOLDERID_Windows, KF_FLAG_DEFAULT, OAIF_EXEC, OPENASINFO,
+    SHOP_FILEPATH, SIGDN, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY,
 };
 
 use super::ole_drag::{strip_verbatim_for_shell, OleGuard};
 use super::to_extended_path;
 use windows::Win32::UI::WindowsAndMessaging::{
-    SystemParametersInfoW, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER, SW_SHOWNORMAL,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer,
+    RegisterClassW, RegisterDeviceNotificationW, SetTimer, SystemParametersInfoW,
+    UnregisterDeviceNotification, DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE, DBT_DEVNODES_CHANGED,
+    DBT_DEVTYP_DEVICEINTERFACE, DEVICE_NOTIFY_WINDOW_HANDLE, DEV_BROADCAST_DEVICEINTERFACE_W, MSG,
+    SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER, SW_SHOWNORMAL, WINDOW_EX_STYLE,
+    WM_DEVICECHANGE, WM_TIMER, WNDCLASSW, WS_POPUP,
 };
 
 const DRIVE_REMOVABLE: u32 = 2;
@@ -30,6 +45,19 @@ const DRIVE_FIXED: u32 = 3;
 const DRIVE_REMOTE: u32 = 4;
 const DRIVE_CDROM: u32 = 5;
 const DRIVE_RAMDISK: u32 = 6;
+const WPD_DEVICE_INTERFACE: GUID = GUID::from_u128(0x6ac27878_a6fa_4155_ba85_f98f491d4f33);
+
+const DEVICE_WATCHER_CLASS: PCWSTR = w!("OxiDIR_DeviceChangeWatcher_v1");
+const DEVICE_WATCHER_TITLE: &str = "OxiDIR Device Change Watcher";
+const DEVICE_DEBOUNCE_TIMER: usize = 1;
+const DEVICE_LIVENESS_TIMER: usize = 2;
+const DEVICE_DEBOUNCE_MS: u32 = 400;
+const DEVICE_LIVENESS_MS: u32 = 250;
+static DEVICE_WATCHER_CLASS_REGISTERED: OnceLock<bool> = OnceLock::new();
+
+thread_local! {
+    static DEVICE_CHANGE_DUE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KnownFolder {
@@ -66,6 +94,14 @@ impl DriveInfo {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortableDevice {
+    /// Friendly display name from Windows Shell.
+    pub name: CompactString,
+    /// Shell parsing path using SIGDN_DESKTOPABSOLUTEPARSING.
+    pub parsing_name: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SidebarRoots {
     /// `%USERPROFILE%` (or `FOLDERID_Profile`) if it exists on disk.
@@ -77,6 +113,7 @@ pub struct SidebarRoots {
     /// Known folders in 3×2 order: desktop, downloads, documents, pictures, music, videos.
     pub pinned: Vec<KnownFolder>,
     pub drives: Vec<DriveInfo>,
+    pub portable_devices: Vec<PortableDevice>,
 }
 
 fn wide_nul(s: &std::ffi::OsStr) -> Vec<u16> {
@@ -265,7 +302,83 @@ fn load_drive(letter: char) -> Option<DriveInfo> {
     })
 }
 
-/// Blocking: queries known folders and every logical drive. Call off the UI thread.
+fn is_portable_device_path(path: &str) -> bool {
+    const THIS_PC: &str = "::{20d04fe0-3aea-1069-a2d8-08002b30309d}";
+    const PORTABLE_DEVICES: &str = "::{35786d3c-b075-49b9-88dd-029876e11c01}";
+    const WPD_INTERFACE_SUFFIX: &str = "#{6ac27878-a6fa-4155-ba85-f98f491d4f33}";
+    let path = path.to_ascii_lowercase();
+    let local = path
+        .strip_prefix(THIS_PC)
+        .or_else(|| path.strip_prefix(PORTABLE_DEVICES))
+        .unwrap_or(&path);
+    // A namespace prefix can contribute one separator before the device interface path.
+    let device = local.strip_prefix(r"\\?\").or_else(|| local.strip_prefix(r"\\\?\"));
+    if device.is_some_and(|id| id.starts_with("usb#") || id.ends_with(WPD_INTERFACE_SUFFIX)) {
+        return true;
+    }
+    let id = device.unwrap_or_else(|| local.strip_prefix('\\').unwrap_or(local));
+    id.starts_with("wpdbusenum#")
+        || id.starts_with("swd#wpdbusenum#")
+        || id.starts_with("root#wpdbusenum#")
+}
+
+fn shell_item_display_name(item: &IShellItem, format: SIGDN) -> Option<String> {
+    // SAFETY: the item is live on this STA and Shell allocates the returned name with CoTaskMemAlloc.
+    unsafe {
+        let name = item.GetDisplayName(format).ok()?;
+        let result = if name.is_null() { None } else { name.to_string().ok() };
+        CoTaskMemFree(Some(name.0.cast()));
+        result.filter(|name| !name.is_empty())
+    }
+}
+
+fn portable_device_from_shell_item(item: &IShellItem) -> Option<PortableDevice> {
+    // SAFETY: this shell item is used only from the STA on which it was enumerated.
+    let attrs = unsafe { item.GetAttributes(SFGAO_FILESYSTEM | SFGAO_FOLDER) }.ok()?;
+    if attrs.contains(SFGAO_FILESYSTEM) || !attrs.contains(SFGAO_FOLDER) {
+        return None;
+    }
+    let parsing_name = shell_item_display_name(item, SIGDN_DESKTOPABSOLUTEPARSING)?;
+    if !is_portable_device_path(&parsing_name) {
+        return None;
+    }
+    let name = shell_item_display_name(item, SIGDN_NORMALDISPLAY)?;
+    Some(PortableDevice {
+        name: CompactString::new(name),
+        parsing_name,
+    })
+}
+
+fn enumerate_portable_devices() -> windows::core::Result<Vec<PortableDevice>> {
+    let sta = super::ComApartment::sta();
+    if !sta.initialized {
+        return Ok(Vec::new());
+    }
+    // SAFETY: Shell interfaces and output items are created and released on this STA.
+    let items = unsafe {
+        let computer: IShellItem =
+            SHGetKnownFolderItem(&FOLDERID_ComputerFolder, KF_FLAG_DEFAULT, None)?;
+        computer.BindToHandler::<_, IEnumShellItems>(None::<&IBindCtx>, &BHID_EnumItems)?
+    };
+    let mut devices = Vec::new();
+    let mut seen = HashSet::new();
+    loop {
+        let mut batch = [None];
+        let mut fetched = 0;
+        // SAFETY: the array has one initialized output slot and the count is writable.
+        unsafe { items.Next(&mut batch, Some(&mut fetched)) }?;
+        let [Some(item)] = batch else { break };
+        if let Some(device) = portable_device_from_shell_item(&item) {
+            if seen.insert(device.parsing_name.to_ascii_lowercase()) {
+                devices.push(device);
+            }
+        }
+    }
+    devices.sort_by_cached_key(|device| device.name.to_lowercase());
+    Ok(devices)
+}
+
+/// Blocking: queries known folders, logical drives, and Shell portable devices. Call off the UI thread.
 pub fn load_sidebar_roots_sync() -> SidebarRoots {
     // SAFETY: no arguments.
     let mask = unsafe { GetLogicalDrives() };
@@ -289,6 +402,7 @@ pub fn load_sidebar_roots_sync() -> SidebarRoots {
         onedrive: load_onedrive(),
         pinned: load_known_folders(),
         drives,
+        portable_devices: enumerate_portable_devices().unwrap_or_default(),
     }
 }
 
@@ -302,6 +416,108 @@ pub fn load_sidebar_roots_async() -> flume::Receiver<SidebarRoots> {
         })
         .expect("failed to spawn drive loader thread");
     rx
+}
+
+/// Receives a refresh signal after a burst of device changes. Drop the receiver to stop the watcher.
+pub fn start_device_change_watcher() -> flume::Receiver<()> {
+    spawn_device_change_watcher(DEVICE_WATCHER_TITLE).0
+}
+
+fn spawn_device_change_watcher(title: &str) -> (flume::Receiver<()>, std::io::Result<JoinHandle<()>>) {
+    let (tx, rx) = flume::bounded(1);
+    let title = wide_str(title);
+    let thread = std::thread::Builder::new()
+        .name("oxidir-devwatch".into())
+        .spawn(move || run_device_change_watcher(&title, &tx));
+    (rx, thread)
+}
+
+fn run_device_change_watcher(title: &[u16], tx: &flume::Sender<()>) {
+    // SAFETY: the class name is static; this thread creates, pumps and destroys its own window.
+    unsafe {
+        let Ok(module) = GetModuleHandleW(PCWSTR::null()) else {
+            return;
+        };
+        let instance = HINSTANCE(module.0);
+        let registered = DEVICE_WATCHER_CLASS_REGISTERED.get_or_init(|| {
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(device_change_wndproc),
+                hInstance: instance,
+                lpszClassName: DEVICE_WATCHER_CLASS,
+                ..Default::default()
+            }) != 0
+        });
+        if !registered {
+            return;
+        }
+
+        // A hidden top-level window receives system broadcasts such as volume and devnode changes.
+        let Ok(hwnd) = CreateWindowExW(
+            WINDOW_EX_STYLE::default(), DEVICE_WATCHER_CLASS, PCWSTR(title.as_ptr()),
+            WS_POPUP, 0, 0, 0, 0, None, None, Some(instance), None,
+        ) else {
+            return;
+        };
+        let filter = DEV_BROADCAST_DEVICEINTERFACE_W {
+            dbcc_size: size_of::<DEV_BROADCAST_DEVICEINTERFACE_W>() as u32,
+            dbcc_devicetype: DBT_DEVTYP_DEVICEINTERFACE.0,
+            dbcc_classguid: WPD_DEVICE_INTERFACE,
+            ..Default::default()
+        };
+        // Interface events cover WPD availability as well as the default top-level broadcasts.
+        let wpd = RegisterDeviceNotificationW(
+            HANDLE(hwnd.0),
+            (&filter as *const DEV_BROADCAST_DEVICEINTERFACE_W).cast(),
+            DEVICE_NOTIFY_WINDOW_HANDLE,
+        );
+        if SetTimer(Some(hwnd), DEVICE_LIVENESS_TIMER, DEVICE_LIVENESS_MS, None) != 0 {
+            let mut msg = MSG::default();
+            while !tx.is_disconnected() && GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                if msg.hwnd == hwnd
+                    && msg.message == WM_TIMER
+                    && matches!(msg.wParam.0, DEVICE_DEBOUNCE_TIMER | DEVICE_LIVENESS_TIMER)
+                {
+                    let refresh = DEVICE_CHANGE_DUE.with(|due| {
+                        if due.get().is_some_and(|deadline| Instant::now() >= deadline) {
+                            due.set(None);
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if refresh {
+                        let _ = KillTimer(Some(hwnd), DEVICE_DEBOUNCE_TIMER);
+                        let _ = tx.try_send(());
+                    }
+                } else {
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+        if let Ok(wpd) = wpd {
+            let _ = UnregisterDeviceNotification(wpd);
+        }
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+extern "system" fn device_change_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // SAFETY: the callback runs on the thread that owns the window; only the event code is used.
+    unsafe {
+        if msg == WM_DEVICECHANGE
+            && matches!(
+                wparam.0 as u32,
+                DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE | DBT_DEVNODES_CHANGED
+            )
+        {
+            let debounce = Duration::from_millis(u64::from(DEVICE_DEBOUNCE_MS));
+            DEVICE_CHANGE_DUE.with(|due| due.set(Some(Instant::now() + debounce)));
+            // Setting an existing timer restarts the debounce period after the newest event.
+            SetTimer(Some(hwnd), DEVICE_DEBOUNCE_TIMER, DEVICE_DEBOUNCE_MS, None);
+            return LRESULT(1);
+        }
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
 }
 
 fn shell_open(target: &[u16]) -> anyhow::Result<()> {
@@ -332,17 +548,44 @@ pub fn open_item(path: &Path) -> anyhow::Result<()> {
     shell_open(&wide_nul(clean.as_os_str())).with_context(|| format!("Could not open {}", path.display()))
 }
 
+/// Resolves the absolute Windows Explorer path via `SHGetKnownFolderPath(FOLDERID_Windows)`
+/// so `Command::new` never trusts environment overrides or searches beside a portable `OxiDIR.exe`.
+fn windows_explorer_exe() -> Result<PathBuf, String> {
+    let win_dir = known_folder_path(&FOLDERID_Windows)
+        .ok_or_else(|| "Could not locate the Windows directory for explorer.exe".to_string())?;
+    let exe = win_dir.join("explorer.exe");
+    if exe.is_file() {
+        Ok(exe)
+    } else {
+        Err(format!("Windows Explorer executable not found at {}", exe.display()))
+    }
+}
+
 /// Opens Explorer with `path` selected.
 pub fn open_in_explorer(path: &Path) -> anyhow::Result<()> {
     let clean = strip_verbatim_for_shell(&std::path::absolute(path)?);
+    let explorer = windows_explorer_exe().map_err(|e| anyhow!("{e}"))?;
     let mut args = OsString::from("/select,\"");
     args.push(clean.as_os_str());
     args.push("\"");
-    std::process::Command::new("explorer.exe")
+    std::process::Command::new(explorer)
         .raw_arg(args)
         .spawn()
         .with_context(|| format!("Could not reveal {} in Explorer", path.display()))?;
     Ok(())
+}
+
+/// Opens a Shell portable-device parsing name directly in Windows Explorer.
+pub fn open_portable_device(parsing_name: &str) -> Result<(), String> {
+    if parsing_name.trim().is_empty() || parsing_name.chars().any(char::is_control) {
+        return Err("Invalid portable device parsing name".into());
+    }
+    let explorer = windows_explorer_exe()?;
+    std::process::Command::new(explorer)
+        .arg(parsing_name)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| format!("Could not open the portable device in Explorer: {error}"))
 }
 
 pub fn open_recycle_bin() -> anyhow::Result<()> {
@@ -480,6 +723,107 @@ pub fn create_new_text_file(dir: &Path) -> Result<PathBuf, String> {
 mod tests {
     use super::*;
     use crate::fs::bench::TempDir;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, GetAncestor, IsWindow, IsWindowVisible, SendMessageTimeoutW, DBT_DEVTYP_VOLUME,
+        DEV_BROADCAST_VOLUME, GA_ROOT, SMTO_ABORTIFHUNG,
+    };
+
+    #[test]
+    fn portable_device_filter_accepts_wpd_paths_and_excludes_other_shell_folders() {
+        let mtp = r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\\?\usb#vid_1234&pid_5678#device";
+        let software_device = r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\\\?\SWD#WPDBUSENUM#device";
+        let other_bus = r"\\?\root#wpd#0001#{6ac27878-a6fa-4155-ba85-f98f491d4f33}";
+        assert!(is_portable_device_path(mtp));
+        assert!(is_portable_device_path(software_device));
+        assert!(is_portable_device_path(other_bus));
+
+        assert!(!is_portable_device_path(r"C:\"));
+        assert!(!is_portable_device_path(r"\\?\C:\"));
+        assert!(!is_portable_device_path(r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\::{21EC2020-3AEA-1069-A2DD-08002B30309D}"));
+        assert!(!is_portable_device_path(r"::{21EC2020-3AEA-1069-A2DD-08002B30309D}\\\?\usb#unrelated"));
+    }
+
+    #[test]
+    fn portable_device_open_rejects_empty_and_control_characters() {
+        for invalid in ["", "  ", "device\0name", "device\nname"] {
+            assert!(open_portable_device(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn device_change_watcher_coalesces_broadcasts_and_stops_after_receiver_drop() {
+        let title = format!("{DEVICE_WATCHER_TITLE} Test {}", std::process::id());
+        let (rx, thread) = spawn_device_change_watcher(&title);
+        let thread = thread.unwrap();
+        let title = wide_str(&title);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let hwnd = loop {
+            // SAFETY: class and title strings are NUL-terminated and outlive FindWindowW.
+            if let Ok(hwnd) = unsafe { FindWindowW(DEVICE_WATCHER_CLASS, PCWSTR(title.as_ptr())) } {
+                break hwnd;
+            }
+            assert!(!thread.is_finished() && Instant::now() < deadline, "device watcher did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        // SAFETY: hwnd is the test watcher window.
+        unsafe {
+            assert_eq!(GetAncestor(hwnd, GA_ROOT), hwnd);
+            assert!(!IsWindowVisible(hwnd).as_bool());
+        }
+        let volume = DEV_BROADCAST_VOLUME {
+            dbcv_size: size_of::<DEV_BROADCAST_VOLUME>() as u32,
+            dbcv_devicetype: DBT_DEVTYP_VOLUME.0,
+            dbcv_unitmask: 1 << (b'Z' - b'A'),
+            ..Default::default()
+        };
+        let volume_payload = LPARAM(&volume as *const DEV_BROADCAST_VOLUME as isize);
+        let send_event = |event, payload| {
+            let sent_at = Instant::now();
+            let mut ack = 0;
+            // SAFETY: the volume payload remains live for this synchronous send. Devnode changes
+            // use zero lParam, and the watcher reads only the event code.
+            let sent = unsafe {
+                SendMessageTimeoutW(
+                    hwnd, WM_DEVICECHANGE, WPARAM(event as usize), payload,
+                    SMTO_ABORTIFHUNG, 2000, Some(&mut ack),
+                )
+            };
+            assert_ne!(sent.0, 0, "could not send device event {event:#x}: {}", std::io::Error::last_os_error());
+            assert_eq!(ack, 1);
+            sent_at
+        };
+        send_event(DBT_DEVICEARRIVAL, volume_payload);
+        send_event(DBT_DEVICEREMOVECOMPLETE, volume_payload);
+        let last_send = send_event(DBT_DEVNODES_CHANGED, LPARAM(0));
+
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+        assert!(last_send.elapsed() >= Duration::from_millis(350), "refresh was not debounced");
+        assert_eq!(rx.recv_timeout(Duration::from_millis(600)), Err(flume::RecvTimeoutError::Timeout));
+        drop(rx);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !thread.is_finished() {
+            assert!(Instant::now() < deadline, "device watcher kept running after its receiver dropped");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        thread.join().unwrap();
+        // SAFETY: IsWindow accepts a stale handle and returns false after destruction.
+        assert!(!unsafe { IsWindow(Some(hwnd)) }.as_bool());
+    }
+
+    #[test]
+    fn sidebar_roots_reports_live_portable_devices() {
+        let roots = load_sidebar_roots_async().recv_timeout(Duration::from_secs(30)).unwrap();
+        let drive_letters: Vec<_> = roots.drives.iter().map(|drive| drive.letter.as_str()).collect();
+        let device_names: Vec<_> = roots.portable_devices.iter().map(|device| device.name.as_str()).collect();
+        println!("Sidebar roots detected logical drives {drive_letters:?} and portable devices {device_names:?}");
+
+        let parsing_names: HashSet<_> = roots.portable_devices.iter()
+            .map(|device| device.parsing_name.to_ascii_lowercase()).collect();
+        assert_eq!(parsing_names.len(), roots.portable_devices.len());
+        assert!(parsing_names.iter().all(|name| is_portable_device_path(name)));
+        assert!(roots.portable_devices.windows(2).all(|pair| pair[0].name.to_lowercase() <= pair[1].name.to_lowercase()));
+    }
 
     #[test]
     fn create_text_file_preserves_existing_content_and_returns_plain_paths() {

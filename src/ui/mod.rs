@@ -12,7 +12,7 @@ pub mod toolbar;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,12 +33,13 @@ use oxidir::fs::{
     download_and_apply_update_async, empty_recycle_bin_async, execute_batch_rename_async,
     extract_zip_async, filter_and_sort, find_duplicates_async, format_size,
     get_default_file_manager_status, is_ctrl_down, list_recycle_bin_async, load_properties_async,
-    load_sidebar_roots_async, open_in_explorer, open_item, open_shell_menu_session_async,
-    open_with_dialog_async, preview_batch_rename, restore_recycle_items_async,
-    restore_windows_explorer_default, run_redo_step_async, run_undo_step_async, same_volume,
-    set_as_default_file_manager, set_desktop_wallpaper_async, show_properties_dialog,
-    show_shell_context_menu_async, start_ole_drag_out, sync_win32_menu_theme,
-    unique_extract_subfolder, unique_zip_dest, validate_file_name,
+    load_sidebar_roots_async, open_in_explorer, open_item, open_portable_device,
+    open_shell_menu_session_async, open_with_dialog_async, preview_batch_rename,
+    restore_recycle_items_async, restore_windows_explorer_default, run_redo_step_async,
+    run_undo_step_async, same_volume, set_as_default_file_manager, set_desktop_wallpaper_async,
+    show_properties_dialog, show_shell_context_menu_async, start_device_change_watcher,
+    start_ole_drag_out, sync_win32_menu_theme, unique_extract_subfolder, unique_zip_dest,
+    validate_file_name,
 };
 use gpui::{
     App, ClipboardItem, Context, DragMoveEvent, Entity, FocusHandle, Focusable, IntoElement,
@@ -511,6 +512,7 @@ pub struct ChalzFilesApp {
     pub config: AppConfig,
     pub theme: ThemeColors,
     pub sidebar_roots: SidebarRoots,
+    sidebar_roots_gen: AtomicU64,
     pub ops_worker: OpsWorker,
     pub watcher: FolderWatcher,
     pub folder_size_worker: FolderSizeWorker,
@@ -716,6 +718,7 @@ impl ChalzFilesApp {
             config,
             theme,
             sidebar_roots: SidebarRoots::default(),
+            sidebar_roots_gen: AtomicU64::new(0),
             ops_worker,
             watcher,
             folder_size_worker,
@@ -802,6 +805,22 @@ impl ChalzFilesApp {
                         });
                         window.activate_window();
                         app_cx.activate(true);
+                    });
+                    if res.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        let device_rx = start_device_change_watcher();
+        let device_app = cx.weak_entity();
+        window
+            .spawn(cx, async move |cx| {
+                while let Ok(()) = device_rx.recv_async().await {
+                    let res = cx.update(|_, app_cx| {
+                        let _ = device_app.update(app_cx, |app, cx| {
+                            app.start_sidebar_roots(cx);
+                        });
                     });
                     if res.is_err() {
                         break;
@@ -1354,12 +1373,15 @@ impl ChalzFilesApp {
     }
 
     fn start_sidebar_roots(&self, cx: &mut Context<Self>) {
+        let gen = self.sidebar_roots_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let rx = load_sidebar_roots_async();
         cx.spawn(async move |this, cx| {
             if let Ok(roots) = rx.recv_async().await {
                 let _ = this.update(cx, |app, cx| {
-                    app.sidebar_roots = roots;
-                    cx.notify();
+                    if app.sidebar_roots_gen.load(Ordering::Relaxed) == gen {
+                        app.sidebar_roots = roots;
+                        cx.notify();
+                    }
                 });
             }
         })
@@ -3455,6 +3477,42 @@ impl ChalzFilesApp {
             self.op_error = Some(e.to_string());
             cx.notify();
         }
+    }
+
+    pub fn open_portable_device_item(
+        &mut self,
+        parsing_name: String,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        self.close_custom_shell_menu(cx);
+        self.sort_menu_open = false;
+        let (tx, rx) = flume::bounded(1);
+        let spawned = std::thread::Builder::new()
+            .name("oxidir-open-device".into())
+            .spawn(move || {
+                let _ = tx.send(open_portable_device(&parsing_name));
+            });
+        if let Err(err) = spawned {
+            self.op_error = Some(format!("Could not open {name}: {err}"));
+            cx.notify();
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv_async().await {
+                let _ = this.update(cx, |app, cx| match res {
+                    Ok(()) => {
+                        app.show_status_toast(format!("Opened {name} in File Explorer"), cx);
+                    }
+                    Err(err) => {
+                        app.op_error = Some(err);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn open_with_path(&mut self, path: &Path, cx: &mut Context<Self>) {
@@ -6672,6 +6730,7 @@ impl Render for ChalzFilesApp {
         let show_duplicate_finder = self.duplicate_finder.is_some();
         let show_properties_modal = self.properties_modal.is_some();
         let show_command_palette = self.command_palette.is_some();
+        let is_maximized = window.is_maximized();
 
         div()
             .id("chalz-root")
@@ -6679,11 +6738,9 @@ impl Render for ChalzFilesApp {
             .flex()
             .flex_col()
             .size_full()
-            .rounded(px(12.0))
+            .when(!is_maximized, |el| el.rounded(px(8.0)))
             .overflow_hidden()
             .bg(t.root_bg())
-            .border_1()
-            .border_color(t.glass_rim)
             .text_color(t.text_primary)
             .font_family(self.config.font.family())
             .key_context("ChalzFiles")

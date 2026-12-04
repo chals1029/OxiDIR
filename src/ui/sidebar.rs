@@ -7,6 +7,7 @@ use gpui::{
     ease_out_quint, prelude::*, px, relative, rgba, svg,
 };
 
+use crate::config::IconStyle;
 use crate::ui::icons::{
     category_icon_color, category_icon_path, known_folder_icon_path, sidebar_icon_color,
 };
@@ -38,6 +39,7 @@ pub fn render_sidebar(
     let user_profile = app.sidebar_roots.user_profile.clone();
     let onedrive = app.sidebar_roots.onedrive.clone();
     let drives = app.sidebar_roots.drives.clone();
+    let portable_devices = app.sidebar_roots.portable_devices.clone();
 
     let sidebar_w = app.sidebar_width_px();
 
@@ -601,7 +603,11 @@ pub fn render_sidebar(
                                 .overflow_hidden()
                                 .child(
                                     svg()
-                                        .path("icons/drive.svg")
+                                        .path(if drv.is_removable {
+                                            "icons/usb.svg"
+                                        } else {
+                                            "icons/drive.svg"
+                                        })
                                         .size(px(14.0 * z))
                                         .flex_shrink_0()
                                         .text_color(if is_active {
@@ -666,6 +672,61 @@ pub fn render_sidebar(
                     } else {
                         item.into_any_element()
                     }
+                }))
+                .children(portable_devices.into_iter().enumerate().map(|(ix, dev)| {
+                    let dev_name = dev.name.to_string();
+                    let parsing_name = dev.parsing_name;
+                    let icon_col = if icon_style == IconStyle::Monochrome {
+                        t.text_secondary
+                    } else {
+                        t.accent_primary
+                    };
+                    div()
+                        .id(SharedString::from(format!("sidebar-device-{ix}")))
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px((8.0 * z).round()))
+                        .h(px((30.0 * z).round()))
+                        .px(px((10.0 * z).round()))
+                        .rounded(px(10.0))
+                        .overflow_hidden()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.surface_hover))
+                        .active(|s| s.opacity(0.86))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_portable_device_item(
+                                parsing_name.clone(),
+                                dev_name.clone(),
+                                cx,
+                            );
+                        }))
+                        .child(
+                            svg()
+                                .path("icons/device-phone.svg")
+                                .size(px(14.0 * z))
+                                .flex_shrink_0()
+                                .text_color(icon_col),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_size(px(11.5 * z))
+                                .text_color(t.text_primary)
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(dev.name.to_string()),
+                        )
+                        .child(
+                            svg()
+                                .path("icons/external-link.svg")
+                                .size(px(11.0 * z))
+                                .flex_shrink_0()
+                                .text_color(t.text_muted),
+                        )
                 })),
         )
         // 5. Pinned Settings footer
