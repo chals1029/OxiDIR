@@ -24,17 +24,18 @@ use oxidir::fs::{
     FolderSizeWorker, FolderWatcher, FsErrorKind, IconCategory, OleDragOutcome, OpsWorker,
     PreviewData, PreviewHandle, PreviewResult, QuickLookData, QuickLookHandle, QuickLookResult,
     RecycleItem, SEARCH_MAX_RESULTS, ScanEvent, ScannerHandle, SearchEvent, SearchSpec,
-    SearchWorker, ShellMenuOutcome, ShellMenuRequest, SidebarRoots, SortColumn, SortOrder,
-    ThumbResult, ThumbWorker, UndoEntry, UndoStack, UndoStepOutcome, UpdateCheckOutcome,
-    UpdateInfo, UpdateInstallEvent, WatchEvent, check_for_updates_async, compress_to_zip_async,
-    create_new_text_file, download_and_apply_update_async, empty_recycle_bin_async,
-    execute_batch_rename_async, extract_zip_async, filter_and_sort, find_duplicates_async,
-    format_size, is_ctrl_down, list_recycle_bin_async, load_sidebar_roots_async, open_in_explorer,
-    open_item, open_with_dialog_async, preview_batch_rename, restore_recycle_items_async,
-    run_redo_step_async, run_undo_step_async, same_volume, set_desktop_wallpaper_async,
-    show_properties_dialog, show_shell_context_menu_async, start_ole_drag_out,
-    sync_win32_menu_theme,
-    unique_extract_subfolder, unique_zip_dest, validate_file_name,
+    SearchWorker, ShellMenuIcon, ShellMenuItem, ShellMenuOutcome, ShellMenuRequest,
+    ShellMenuSession, SidebarRoots, SortColumn, SortOrder, ThumbResult, ThumbWorker, UndoEntry,
+    UndoStack, UndoStepOutcome, UpdateCheckOutcome, UpdateInfo, UpdateInstallEvent, WatchEvent,
+    check_for_updates_async, compress_to_zip_async, create_new_text_file,
+    download_and_apply_update_async, empty_recycle_bin_async, execute_batch_rename_async,
+    extract_zip_async, filter_and_sort, find_duplicates_async, format_size, is_ctrl_down,
+    list_recycle_bin_async, load_sidebar_roots_async, open_in_explorer, open_item,
+    open_shell_menu_session_async, open_with_dialog_async, preview_batch_rename,
+    restore_recycle_items_async, run_redo_step_async, run_undo_step_async, same_volume,
+    set_desktop_wallpaper_async, show_properties_dialog, show_shell_context_menu_async,
+    start_ole_drag_out, sync_win32_menu_theme, unique_extract_subfolder, unique_zip_dest,
+    validate_file_name,
 };
 use gpui::{
     App, ClipboardItem, Context, DragMoveEvent, Entity, FocusHandle, Focusable, IntoElement,
@@ -270,6 +271,36 @@ pub struct ContextMenuState {
     pub position: Point<Pixels>,
     pub target_entry: Option<u32>,
     pub pane: PaneId,
+}
+
+#[derive(Clone)]
+pub struct CustomShellMenuEntry {
+    pub item: ShellMenuItem,
+    pub icon_image: Option<Arc<RenderImage>>,
+}
+
+#[derive(Clone)]
+pub struct CustomShellSubmenu {
+    pub path: Vec<u32>,
+    pub anchor_row_idx: usize,
+    pub loading: bool,
+    pub entries: Vec<CustomShellMenuEntry>,
+    pub error: Option<String>,
+    pub scroll_handle: ScrollHandle,
+}
+
+pub struct CustomShellMenuState {
+    pub generation: u64,
+    pub pane: PaneId,
+    pub affected_dir: PathBuf,
+    pub req: ShellMenuRequest,
+    pub position: Point<Pixels>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub session: Option<ShellMenuSession>,
+    pub entries: Vec<CustomShellMenuEntry>,
+    pub open_submenus: Vec<CustomShellSubmenu>,
+    pub scroll_handle: ScrollHandle,
 }
 
 #[derive(Debug, Clone)]
@@ -517,6 +548,8 @@ pub struct ChalzFilesApp {
     pub update_state: UpdateUiState,
     pub update_check_gen: u64,
     pub context_menu: Option<ContextMenuState>,
+    pub custom_shell_menu: Option<CustomShellMenuState>,
+    pub custom_shell_menu_gen: u64,
     pub preview_path: Option<PathBuf>,
     pub preview_entry: Option<FileEntry>,
     pub preview_loading: bool,
@@ -696,6 +729,8 @@ impl ChalzFilesApp {
             update_state: UpdateUiState::Idle,
             update_check_gen: 0,
             context_menu: None,
+            custom_shell_menu: None,
+            custom_shell_menu_gen: 0,
             preview_path: None,
             preview_entry: None,
             preview_loading: false,
@@ -899,6 +934,7 @@ impl ChalzFilesApp {
     pub fn toggle_split_view(&mut self, cx: &mut Context<Self>) {
         self.config.split_open = !self.config.split_open;
         self.context_menu = None;
+        self.close_custom_shell_menu(cx);
         self.sort_menu_open = false;
         if self.config.split_open {
             let needs_init = self.right_pane.entries.is_empty()
@@ -966,6 +1002,7 @@ impl ChalzFilesApp {
             true
         };
         self.context_menu = None;
+        self.close_custom_shell_menu(cx);
         self.save_config();
         self.show_status_toast(
             if added {
@@ -1187,6 +1224,10 @@ impl ChalzFilesApp {
                 }
                 dropped += 1;
             }
+        }
+        if self.custom_shell_menu.is_some() {
+            self.close_custom_shell_menu(cx);
+            dropped += 1;
         }
         Self::drop_images_safe(deferred, cx);
         if dropped > 0 {
@@ -1913,6 +1954,7 @@ impl ChalzFilesApp {
     pub fn navigate_to(&mut self, path: PathBuf, push_history: bool, cx: &mut Context<Self>) {
         self.rename_state = None;
         self.context_menu = None;
+        self.close_custom_shell_menu(cx);
         self.sort_menu_open = false;
         self.settings_open = false;
         self.path_editing = false;
@@ -1966,6 +2008,7 @@ impl ChalzFilesApp {
     pub fn open_recycle_bin_tab(&mut self, push_history: bool, cx: &mut Context<Self>) {
         self.rename_state = None;
         self.context_menu = None;
+        self.close_custom_shell_menu(cx);
         self.sort_menu_open = false;
         self.settings_open = false;
         self.path_editing = false;
@@ -2039,6 +2082,7 @@ impl ChalzFilesApp {
     ) {
         self.set_active_pane(pane, cx);
         self.context_menu = None;
+        self.close_custom_shell_menu(cx);
         self.sort_menu_open = false;
         let tab = self.pane_mut(pane);
         let vis = tab.visible_recycle_indices();
@@ -2237,6 +2281,7 @@ impl ChalzFilesApp {
         self.active_tab = self.tabs.len() - 1;
         self.rename_state = None;
         self.context_menu = None;
+        self.close_custom_shell_menu(cx);
         self.sort_menu_open = false;
         self.sort_dismissed_at_pos = None;
         self.settings_open = false;
@@ -2267,6 +2312,7 @@ impl ChalzFilesApp {
         self.active_tab = index;
         self.rename_state = None;
         self.context_menu = None;
+        self.close_custom_shell_menu(cx);
         self.sort_menu_open = false;
         self.sort_dismissed_at_pos = None;
         self.settings_open = false;
@@ -2300,6 +2346,7 @@ impl ChalzFilesApp {
         }
         self.rename_state = None;
         self.context_menu = None;
+        self.close_custom_shell_menu(cx);
         self.sort_menu_open = false;
         self.sort_dismissed_at_pos = None;
         self.settings_open = false;
@@ -2385,6 +2432,7 @@ impl ChalzFilesApp {
         self.settings_open = !self.settings_open;
         self.sort_menu_open = false;
         self.context_menu = None;
+        self.close_custom_shell_menu(cx);
         self.rename_state = None;
         self.path_editing = false;
         cx.notify();
@@ -2426,6 +2474,7 @@ impl ChalzFilesApp {
         self.settings_open = true;
         self.sort_menu_open = false;
         self.context_menu = None;
+        self.close_custom_shell_menu(cx);
         self.rename_state = None;
         self.path_editing = false;
         self.settings_scroll_handle.scroll_to_bottom();
@@ -2602,6 +2651,7 @@ impl ChalzFilesApp {
         self.path_editing = true;
         self.sort_menu_open = false;
         self.context_menu = None;
+        self.close_custom_shell_menu(cx);
         self.path_input.update(cx, |i, cx| {
             i.set_text(current, true, cx);
         });
@@ -2662,6 +2712,7 @@ impl ChalzFilesApp {
     ) {
         self.set_active_pane(pane, cx);
         self.context_menu = None;
+        self.close_custom_shell_menu(cx);
         self.sort_menu_open = false;
         let tab = self.pane_mut(pane);
         let Some(&entry_idx) = tab.filtered_indices.get(vis_ix) else {
@@ -3455,6 +3506,9 @@ impl ChalzFilesApp {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        self.context_menu = None;
+        self.close_custom_shell_menu(cx);
+        self.sort_menu_open = false;
         let (total_vis, entry, path) = {
             let tab = self.pane(pane);
             let total = tab.filtered_indices.len();
@@ -3607,6 +3661,7 @@ impl ChalzFilesApp {
             return;
         }
         self.context_menu = None;
+        self.close_custom_shell_menu(cx);
         self.sort_menu_open = false;
         self.path_editing = false;
         self.rename_state = None;
@@ -3994,6 +4049,9 @@ impl ChalzFilesApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.context_menu = None;
+        self.close_custom_shell_menu(cx);
+        self.sort_menu_open = false;
         let tab = self.pane(pane);
         if tab.is_recycle_bin {
             return;
@@ -4201,6 +4259,9 @@ impl ChalzFilesApp {
 
     // Duplicate Finder modal
     pub fn open_duplicate_finder_in_pane(&mut self, pane: PaneId, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        self.close_custom_shell_menu(cx);
+        self.sort_menu_open = false;
         if let Some(prev) = self.duplicate_finder.take() {
             prev.cancel.store(true, Ordering::Relaxed);
         }
@@ -4392,6 +4453,7 @@ impl ChalzFilesApp {
     fn on_focus_filter(&mut self, _: &FocusFilter, window: &mut Window, cx: &mut Context<Self>) {
         self.sort_menu_open = false;
         self.context_menu = None;
+        self.close_custom_shell_menu(cx);
         let query = self.tab().filter_query.clone();
         self.filter_input.update(cx, |i, cx| {
             i.set_text(query, true, cx);
@@ -4405,6 +4467,9 @@ impl ChalzFilesApp {
     }
 
     fn on_select_all(&mut self, _: &SelectAllItems, _: &mut Window, cx: &mut Context<Self>) {
+        if self.custom_shell_menu.is_some() {
+            return;
+        }
         if self.tab().is_recycle_bin {
             let tab = self.tab_mut();
             let vis = tab.visible_recycle_indices();
@@ -4419,14 +4484,14 @@ impl ChalzFilesApp {
     }
 
     fn on_copy_items(&mut self, _: &CopyItems, _: &mut Window, cx: &mut Context<Self>) {
-        if self.tab().is_recycle_bin {
+        if self.custom_shell_menu.is_some() || self.tab().is_recycle_bin {
             return;
         }
         self.copy_selected(false, cx);
     }
 
     fn on_copy_as_path(&mut self, _: &CopyAsPath, _: &mut Window, cx: &mut Context<Self>) {
-        if self.tab().is_recycle_bin {
+        if self.custom_shell_menu.is_some() || self.tab().is_recycle_bin {
             return;
         }
         let paths = self.selected_paths();
@@ -4439,28 +4504,28 @@ impl ChalzFilesApp {
     }
 
     fn on_cut_items(&mut self, _: &CutItems, _: &mut Window, cx: &mut Context<Self>) {
-        if self.tab().is_recycle_bin {
+        if self.custom_shell_menu.is_some() || self.tab().is_recycle_bin {
             return;
         }
         self.copy_selected(true, cx);
     }
 
     fn on_paste_items(&mut self, _: &PasteItems, _: &mut Window, cx: &mut Context<Self>) {
-        if self.tab().is_recycle_bin {
+        if self.custom_shell_menu.is_some() || self.tab().is_recycle_bin {
             return;
         }
         self.paste_into_current(cx);
     }
 
     fn on_new_folder(&mut self, _: &NewFolder, _: &mut Window, cx: &mut Context<Self>) {
-        if self.tab().is_recycle_bin {
+        if self.custom_shell_menu.is_some() || self.tab().is_recycle_bin {
             return;
         }
         self.create_new_folder(cx);
     }
 
     fn on_show_properties(&mut self, _: &ShowProperties, _: &mut Window, cx: &mut Context<Self>) {
-        if self.tab().is_recycle_bin {
+        if self.custom_shell_menu.is_some() || self.tab().is_recycle_bin {
             return;
         }
         let target = self
@@ -4476,6 +4541,7 @@ impl ChalzFilesApp {
             || self.batch_rename.is_some()
             || self.duplicate_finder.is_some()
             || self.quick_look.is_some()
+            || self.custom_shell_menu.is_some()
         {
             return;
         }
@@ -4487,6 +4553,7 @@ impl ChalzFilesApp {
             || self.batch_rename.is_some()
             || self.duplicate_finder.is_some()
             || self.quick_look.is_some()
+            || self.custom_shell_menu.is_some()
         {
             return;
         }
@@ -4498,6 +4565,7 @@ impl ChalzFilesApp {
             || self.batch_rename.is_some()
             || self.duplicate_finder.is_some()
             || self.quick_look.is_some()
+            || self.custom_shell_menu.is_some()
         {
             return;
         }
@@ -4512,6 +4580,7 @@ impl ChalzFilesApp {
             || self.batch_rename.is_some()
             || self.duplicate_finder.is_some()
             || self.quick_look.is_some()
+            || self.custom_shell_menu.is_some()
         {
             return;
         }
@@ -4527,6 +4596,9 @@ impl ChalzFilesApp {
     }
 
     fn on_refresh_tab(&mut self, _: &RefreshTab, _: &mut Window, cx: &mut Context<Self>) {
+        if self.custom_shell_menu.is_some() {
+            return;
+        }
         self.refresh_current(cx);
     }
 
@@ -4535,6 +4607,7 @@ impl ChalzFilesApp {
             || self.batch_rename.is_some()
             || self.duplicate_finder.is_some()
             || self.quick_look.is_some()
+            || self.custom_shell_menu.is_some()
         {
             return;
         }
@@ -4562,6 +4635,7 @@ impl ChalzFilesApp {
         if self.command_palette.is_some()
             || self.batch_rename.is_some()
             || self.duplicate_finder.is_some()
+            || self.custom_shell_menu.is_some()
         {
             return;
         }
@@ -4586,7 +4660,10 @@ impl ChalzFilesApp {
             self.step_quick_look(-1, Some(window), cx);
             return;
         }
-        if self.batch_rename.is_some() || self.duplicate_finder.is_some() {
+        if self.batch_rename.is_some()
+            || self.duplicate_finder.is_some()
+            || self.custom_shell_menu.is_some()
+        {
             return;
         }
         if self.tab().is_recycle_bin {
@@ -4617,7 +4694,10 @@ impl ChalzFilesApp {
             self.step_quick_look(1, Some(window), cx);
             return;
         }
-        if self.batch_rename.is_some() || self.duplicate_finder.is_some() {
+        if self.batch_rename.is_some()
+            || self.duplicate_finder.is_some()
+            || self.custom_shell_menu.is_some()
+        {
             return;
         }
         if self.tab().is_recycle_bin {
@@ -4651,6 +4731,7 @@ impl ChalzFilesApp {
         if self.command_palette.is_some()
             || self.batch_rename.is_some()
             || self.duplicate_finder.is_some()
+            || self.custom_shell_menu.is_some()
         {
             return;
         }
@@ -4675,6 +4756,7 @@ impl ChalzFilesApp {
         if self.command_palette.is_some()
             || self.batch_rename.is_some()
             || self.duplicate_finder.is_some()
+            || self.custom_shell_menu.is_some()
         {
             return;
         }
@@ -4697,6 +4779,7 @@ impl ChalzFilesApp {
             || self.command_palette.is_some()
             || self.batch_rename.is_some()
             || self.duplicate_finder.is_some()
+            || self.custom_shell_menu.is_some()
             || self.settings_open
             || self.path_editing
             || self.rename_state.is_some()
@@ -4721,6 +4804,7 @@ impl ChalzFilesApp {
             || self.batch_rename.is_some()
             || self.duplicate_finder.is_some()
             || self.quick_look.is_some()
+            || self.custom_shell_menu.is_some()
         {
             return;
         }
@@ -4737,6 +4821,7 @@ impl ChalzFilesApp {
             || self.batch_rename.is_some()
             || self.duplicate_finder.is_some()
             || self.quick_look.is_some()
+            || self.custom_shell_menu.is_some()
         {
             return;
         }
@@ -4757,6 +4842,7 @@ impl ChalzFilesApp {
         if self.batch_rename.is_some()
             || self.duplicate_finder.is_some()
             || self.quick_look.is_some()
+            || self.custom_shell_menu.is_some()
         {
             return;
         }
@@ -4780,6 +4866,7 @@ impl ChalzFilesApp {
         if self.batch_rename.is_some()
             || self.duplicate_finder.is_some()
             || self.quick_look.is_some()
+            || self.custom_shell_menu.is_some()
         {
             return;
         }
@@ -4819,6 +4906,10 @@ impl ChalzFilesApp {
         }
         if self.context_menu.is_some() {
             self.context_menu = None;
+            changed = true;
+        }
+        if self.custom_shell_menu.is_some() {
+            self.close_custom_shell_menu(cx);
             changed = true;
         }
         if self.sort_menu_open {
@@ -5021,6 +5112,7 @@ impl ChalzFilesApp {
             || self.batch_rename.is_some()
             || self.duplicate_finder.is_some()
             || self.quick_look.is_some()
+            || self.custom_shell_menu.is_some()
             || self.rename_state.is_some()
             || self.path_editing
         {
@@ -5036,6 +5128,7 @@ impl ChalzFilesApp {
             || self.batch_rename.is_some()
             || self.duplicate_finder.is_some()
             || self.quick_look.is_some()
+            || self.custom_shell_menu.is_some()
             || self.rename_state.is_some()
             || self.path_editing
         {
@@ -5117,6 +5210,243 @@ impl ChalzFilesApp {
         .detach();
     }
 
+    pub fn close_custom_shell_menu(&mut self, cx: &mut Context<Self>) {
+        self.custom_shell_menu_gen = self.custom_shell_menu_gen.wrapping_add(1);
+        let Some(mut menu) = self.custom_shell_menu.take() else {
+            return;
+        };
+        if let Some(session) = menu.session.take() {
+            session.close();
+            drop(session);
+        }
+        let mut imgs = Vec::new();
+        collect_custom_shell_entries_images(menu.entries, &mut imgs);
+        for sub in menu.open_submenus {
+            collect_custom_shell_entries_images(sub.entries, &mut imgs);
+        }
+        Self::drop_images_safe(imgs, cx);
+    }
+
+    pub fn collapse_custom_shell_submenus_from(&mut self, depth: usize, cx: &mut Context<Self>) {
+        let Some(menu) = self.custom_shell_menu.as_mut() else {
+            return;
+        };
+        if menu.open_submenus.len() <= depth {
+            return;
+        }
+        let mut imgs = Vec::new();
+        for sub in menu.open_submenus.drain(depth..) {
+            collect_custom_shell_entries_images(sub.entries, &mut imgs);
+        }
+        Self::drop_images_safe(imgs, cx);
+        cx.notify();
+    }
+
+    pub fn open_custom_shell_submenu(
+        &mut self,
+        depth: usize,
+        row_idx: usize,
+        menu_pos: u32,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(menu) = self.custom_shell_menu.as_mut() else {
+            return;
+        };
+        let path = if depth == 0 {
+            vec![menu_pos]
+        } else {
+            let Some(parent) = menu.open_submenus.get(depth - 1) else {
+                return;
+            };
+            let mut next = parent.path.clone();
+            next.push(menu_pos);
+            next
+        };
+        if menu
+            .open_submenus
+            .get(depth)
+            .is_some_and(|existing| existing.path == path)
+        {
+            return;
+        }
+        let mut imgs = Vec::new();
+        for sub in menu.open_submenus.drain(depth..) {
+            collect_custom_shell_entries_images(sub.entries, &mut imgs);
+        }
+        Self::drop_images_safe(imgs, cx);
+
+        let Some(rx) = menu
+            .session
+            .as_ref()
+            .map(|session| session.expand_submenu_async(path.clone()))
+        else {
+            cx.notify();
+            return;
+        };
+        let gen = menu.generation;
+        let target_path = path.clone();
+        menu.open_submenus.push(CustomShellSubmenu {
+            path,
+            anchor_row_idx: row_idx,
+            loading: true,
+            entries: Vec::new(),
+            error: None,
+            scroll_handle: ScrollHandle::new(),
+        });
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv_async().await {
+                let _ = this.update(cx, |app, cx| {
+                    let Some(menu) = app.custom_shell_menu.as_mut() else {
+                        return;
+                    };
+                    if menu.generation != gen {
+                        return;
+                    }
+                    let Some(sub) = menu.open_submenus.get_mut(depth) else {
+                        return;
+                    };
+                    if sub.path != target_path {
+                        return;
+                    }
+                    sub.loading = false;
+                    match res {
+                        Ok(items) => {
+                            sub.entries = shell_menu_entries_from_items(items);
+                            sub.error = None;
+                        }
+                        Err(msg) => {
+                            sub.error = Some(msg);
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn invoke_custom_shell_menu_item(&mut self, cmd_id: u32, cx: &mut Context<Self>) {
+        self.custom_shell_menu_gen = self.custom_shell_menu_gen.wrapping_add(1);
+        let Some(mut menu) = self.custom_shell_menu.take() else {
+            return;
+        };
+        let mut imgs = Vec::new();
+        collect_custom_shell_entries_images(menu.entries, &mut imgs);
+        for sub in menu.open_submenus {
+            collect_custom_shell_entries_images(sub.entries, &mut imgs);
+        }
+        Self::drop_images_safe(imgs, cx);
+
+        let pane = menu.pane;
+        let affected_dir = menu.affected_dir;
+        let Some(session) = menu.session.take() else {
+            cx.notify();
+            return;
+        };
+        self.set_active_pane(pane, cx);
+        cx.notify();
+
+        let rx = session.invoke_async(cmd_id);
+        cx.spawn(async move |this, cx| {
+            let _keep_session = session;
+            if let Ok(res) = rx.recv_async().await {
+                Self::handle_shell_menu_outcome(this, affected_dir, res, cx).await;
+            }
+        })
+        .detach();
+    }
+
+    pub fn open_native_shell_menu_fallback(&mut self, cx: &mut Context<Self>) {
+        let Some((pane, affected_dir, req)) = self
+            .custom_shell_menu
+            .as_ref()
+            .map(|menu| (menu.pane, menu.affected_dir.clone(), menu.req.clone()))
+        else {
+            return;
+        };
+        self.close_custom_shell_menu(cx);
+        self.set_active_pane(pane, cx);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            // Give the previous session STA thread a brief moment to release SHELL_MENU_OPEN.
+            Timer::after(Duration::from_millis(35)).await;
+            let mut res = show_shell_context_menu_async(req.clone()).recv_async().await;
+            let mut retries = 0u8;
+            while matches!(res, Ok(Ok(ShellMenuOutcome::Busy))) && retries < 8 {
+                retries += 1;
+                Timer::after(Duration::from_millis(25)).await;
+                res = show_shell_context_menu_async(req.clone()).recv_async().await;
+            }
+            if let Ok(outcome) = res {
+                Self::handle_shell_menu_outcome(this, affected_dir, outcome, cx).await;
+            }
+        })
+        .detach();
+    }
+
+    async fn handle_shell_menu_outcome(
+        this: gpui::WeakEntity<Self>,
+        affected_dir: PathBuf,
+        res: Result<ShellMenuOutcome, String>,
+        cx: &mut gpui::AsyncApp,
+    ) {
+        match res {
+            Ok(ShellMenuOutcome::Invoked) => {
+                Timer::after(Duration::from_millis(150)).await;
+                let _ = this.update(cx, |app, cx| {
+                    app.watcher.suppress_for(Duration::from_millis(400));
+                    app.dir_cache.invalidate_tree(&affected_dir);
+                    let affected_norm = normalize_cmp_path(&affected_dir);
+                    let mut to_rescan = Vec::new();
+                    let mut recycle_ids = Vec::new();
+                    for tab in &app.tabs {
+                        if tab.is_recycle_bin {
+                            recycle_ids.push(tab.id);
+                        } else if normalize_cmp_path(&tab.path) == affected_norm {
+                            to_rescan.push(tab.id);
+                        }
+                    }
+                    if app.right_pane.is_recycle_bin {
+                        recycle_ids.push(app.right_pane.id);
+                    } else if normalize_cmp_path(&app.right_pane.path) == affected_norm {
+                        to_rescan.push(app.right_pane.id);
+                    }
+                    for id in to_rescan {
+                        app.start_scan_for_tab_id(id, true, cx);
+                    }
+                    for id in recycle_ids {
+                        app.reload_recycle_bin_for_id(id, cx);
+                    }
+                    app.start_sidebar_roots(cx);
+                    cx.notify();
+                });
+            }
+            Ok(ShellMenuOutcome::RecycleItems(targets)) => {
+                let _ = this.update(cx, |app, cx| {
+                    if !targets.is_empty() {
+                        app.submit_file_op(FileOpRequest::DeleteToRecycleBin { targets });
+                        cx.notify();
+                    }
+                });
+            }
+            Ok(ShellMenuOutcome::Cancelled) => {}
+            Ok(ShellMenuOutcome::Busy) => {
+                let _ = this.update(cx, |app, cx| {
+                    app.show_status_toast("Context menu is already open", cx);
+                });
+            }
+            Err(msg) => {
+                let _ = this.update(cx, |app, cx| {
+                    app.op_error = Some(msg);
+                    cx.notify();
+                });
+            }
+        }
+    }
+
     pub fn open_shell_context_menu_for_pane(
         &mut self,
         pane: PaneId,
@@ -5126,20 +5456,18 @@ impl ChalzFilesApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        let prev_context_pos = self.context_menu.as_ref().map(|m| m.position);
+        self.close_custom_shell_menu(cx);
         self.context_menu = None;
         self.sort_menu_open = false;
         if self.pane(pane).is_recycle_bin {
             cx.notify();
             return;
         }
-        let screen_pos = window_pos.map(|rel| {
-            let bounds = window.bounds();
-            let scale = window.scale_factor();
-            (
-                ((f32::from(bounds.origin.x) + f32::from(rel.x)) * scale).round() as i32,
-                ((f32::from(bounds.origin.y) + f32::from(rel.y)) * scale).round() as i32,
-            )
-        });
+        let bounds = window.bounds();
+        let menu_pos = window_pos
+            .or(prev_context_pos)
+            .unwrap_or_else(|| Point::new(bounds.size.width * 0.5, bounds.size.height * 0.4));
 
         let dark_mode = !self.theme.is_light;
         let pane_dir = self.pane(pane).path.clone();
@@ -5151,7 +5479,7 @@ impl ChalzFilesApp {
                         pane_dir,
                         ShellMenuRequest::Items {
                             paths: selected,
-                            screen_pos,
+                            screen_pos: None,
                             extended_verbs,
                             dark_mode,
                         },
@@ -5161,7 +5489,7 @@ impl ChalzFilesApp {
                         pane_dir.clone(),
                         ShellMenuRequest::FolderBackground {
                             dir: pane_dir,
-                            screen_pos,
+                            screen_pos: None,
                             extended_verbs,
                             dark_mode,
                         },
@@ -5174,7 +5502,7 @@ impl ChalzFilesApp {
                         pane_dir.clone(),
                         ShellMenuRequest::FolderBackground {
                             dir: pane_dir,
-                            screen_pos,
+                            screen_pos: None,
                             extended_verbs,
                             dark_mode,
                         },
@@ -5188,7 +5516,7 @@ impl ChalzFilesApp {
                         parent,
                         ShellMenuRequest::Items {
                             paths,
-                            screen_pos,
+                            screen_pos: None,
                             extended_verbs,
                             dark_mode,
                         },
@@ -5199,61 +5527,64 @@ impl ChalzFilesApp {
                 dir.clone(),
                 ShellMenuRequest::FolderBackground {
                     dir,
-                    screen_pos,
+                    screen_pos: None,
                     extended_verbs,
                     dark_mode,
                 },
             ),
         };
+
+        self.custom_shell_menu_gen = self.custom_shell_menu_gen.wrapping_add(1);
+        let gen = self.custom_shell_menu_gen;
+        self.custom_shell_menu = Some(CustomShellMenuState {
+            generation: gen,
+            pane,
+            affected_dir,
+            req: req.clone(),
+            position: menu_pos,
+            loading: true,
+            error: None,
+            session: None,
+            entries: Vec::new(),
+            open_submenus: Vec::new(),
+            scroll_handle: ScrollHandle::new(),
+        });
         cx.notify();
 
-        let rx = show_shell_context_menu_async(req);
+        let rx = open_shell_menu_session_async(req);
         cx.spawn(async move |this, cx| {
             if let Ok(res) = rx.recv_async().await {
-                match res {
-                    Ok(ShellMenuOutcome::Invoked) => {
-                        Timer::after(Duration::from_millis(150)).await;
-                        let _ = this.update(cx, |app, cx| {
-                            app.watcher.suppress_for(Duration::from_millis(400));
-                            app.dir_cache.invalidate_tree(&affected_dir);
-                            let affected_norm = normalize_cmp_path(&affected_dir);
-                            let mut to_rescan = Vec::new();
-                            let mut recycle_ids = Vec::new();
-                            for tab in &app.tabs {
-                                if tab.is_recycle_bin {
-                                    recycle_ids.push(tab.id);
-                                } else if normalize_cmp_path(&tab.path) == affected_norm {
-                                    to_rescan.push(tab.id);
-                                }
+                let _ = this.update(cx, |app, cx| {
+                    let is_current = app
+                        .custom_shell_menu
+                        .as_ref()
+                        .is_some_and(|m| m.generation == gen);
+                    if !is_current {
+                        if let Ok((session, _)) = res {
+                            session.close();
+                            drop(session);
+                        }
+                        return;
+                    }
+                    match res {
+                        Ok((session, items)) => {
+                            let entries = shell_menu_entries_from_items(items);
+                            if let Some(menu) = app.custom_shell_menu.as_mut() {
+                                menu.session = Some(session);
+                                menu.entries = entries;
+                                menu.loading = false;
                             }
-                            if app.right_pane.is_recycle_bin {
-                                recycle_ids.push(app.right_pane.id);
-                            } else if normalize_cmp_path(&app.right_pane.path) == affected_norm {
-                                to_rescan.push(app.right_pane.id);
-                            }
-                            for id in to_rescan {
-                                app.start_scan_for_tab_id(id, true, cx);
-                            }
-                            for id in recycle_ids {
-                                app.reload_recycle_bin_for_id(id, cx);
-                            }
-                            app.start_sidebar_roots(cx);
                             cx.notify();
-                        });
-                    }
-                    Ok(ShellMenuOutcome::Cancelled) => {}
-                    Ok(ShellMenuOutcome::Busy) => {
-                        let _ = this.update(cx, |app, cx| {
-                            app.show_status_toast("Context menu is already open", cx);
-                        });
-                    }
-                    Err(msg) => {
-                        let _ = this.update(cx, |app, cx| {
-                            app.op_error = Some(msg);
+                        }
+                        Err(msg) => {
+                            if let Some(menu) = app.custom_shell_menu.as_mut() {
+                                menu.loading = false;
+                                menu.error = Some(msg);
+                            }
                             cx.notify();
-                        });
+                        }
                     }
-                }
+                });
             }
         })
         .detach();
@@ -5274,6 +5605,11 @@ impl ChalzFilesApp {
             || self.path_editing
         {
             cx.propagate();
+            return;
+        }
+        if self.custom_shell_menu.is_some() {
+            // Second Shift+F10 opens the keyboard-navigable native Windows menu directly.
+            self.open_native_shell_menu_fallback(cx);
             return;
         }
         let pane = self.current_pane();
@@ -5372,6 +5708,7 @@ impl Render for ChalzFilesApp {
         let show_preview = self.effective_preview_open(self.last_viewport_w);
         let sort_menu_open = self.sort_menu_open;
         let context_menu = self.context_menu.clone();
+        let has_custom_shell_menu = self.custom_shell_menu.is_some();
         let show_quick_look = self.quick_look.is_some();
         let show_batch_rename = self.batch_rename.is_some();
         let show_duplicate_finder = self.duplicate_finder.is_some();
@@ -5495,6 +5832,9 @@ impl Render for ChalzFilesApp {
             .when_some(context_menu, |el, menu| {
                 el.child(file_list::render_context_menu(self, &menu, window, cx))
             })
+            .when(has_custom_shell_menu, |el| {
+                el.child(file_list::render_custom_shell_menu(self, window, cx))
+            })
             .when(show_quick_look, |el| {
                 el.child(render_quick_look_modal(self, window, cx))
             })
@@ -5507,6 +5847,32 @@ impl Render for ChalzFilesApp {
             .when(show_command_palette, |el| {
                 el.child(render_command_palette_modal(self, window, cx))
             })
+    }
+}
+
+fn shell_menu_icon_to_render_image(icon: ShellMenuIcon) -> Option<Arc<RenderImage>> {
+    let buf = RgbaImage::from_raw(icon.width, icon.height, icon.bgra)?;
+    Some(Arc::new(RenderImage::new([Frame::new(buf)])))
+}
+
+fn shell_menu_entries_from_items(items: Vec<ShellMenuItem>) -> Vec<CustomShellMenuEntry> {
+    items
+        .into_iter()
+        .map(|mut item| {
+            let icon_image = item.icon.take().and_then(shell_menu_icon_to_render_image);
+            CustomShellMenuEntry { item, icon_image }
+        })
+        .collect()
+}
+
+fn collect_custom_shell_entries_images(
+    entries: Vec<CustomShellMenuEntry>,
+    out: &mut Vec<Arc<RenderImage>>,
+) {
+    for entry in entries {
+        if let Some(img) = entry.icon_image {
+            out.push(img);
+        }
     }
 }
 

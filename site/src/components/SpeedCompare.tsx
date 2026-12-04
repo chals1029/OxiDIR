@@ -29,7 +29,7 @@ const KPI_TARGETS: Record<string, KpiTarget> = {
   'ntfs-scan': { target: 116.88, decimals: 2, suffix: ' ms' },
   'warm-switch': { target: 0, decimals: 0, suffix: ' ms' },
   'idle-ram': { target: 36.29, decimals: 2, suffix: ' MiB' },
-  'portable-exe': { target: 8.76, decimals: 2, suffix: ' MiB' },
+  'portable-exe': { target: 8.86, decimals: 2, suffix: ' MiB' },
 };
 
 function AnimatedKpiValue({
@@ -121,7 +121,7 @@ export function SpeedCompare() {
         {/* Section Header */}
         <div className="mb-10 max-w-2xl">
           <h2 className="text-2xl font-bold tracking-[-0.03em] text-[#F4F6FB] sm:text-4xl">
-            8.76 MiB binary. 116.88 ms for 100k files.
+            8.86 MiB binary. 116.88 ms for 100k files.
           </h2>
           <p className="mt-2 text-sm text-[#9EA6B5]">
             Measured Windows 11 x64 release samples alongside typical Windows file manager runtime architectures.

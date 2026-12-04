@@ -278,6 +278,7 @@ pub fn render_toolbar(
                                     this.sort_dismissed_at_pos = None;
                                     this.sort_menu_open = !this.sort_menu_open;
                                     this.context_menu = None;
+                                    this.close_custom_shell_menu(cx);
                                 }
                                 cx.notify();
                             }),

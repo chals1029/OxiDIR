@@ -3,9 +3,9 @@ export type OxiThemeId = 'obsidian' | 'midnight' | 'pure-black' | 'frosted-light
 export const OXIDIR_META = {
   name: 'OxiDIR',
   version: 'v0.1.0-beta',
-  exeBytes: 9_185_280,
-  exeSizeLabel: '8.76 MiB',
-  exeBytesFormatted: '9,185,280 B',
+  exeBytes: 9_292_800,
+  exeSizeLabel: '8.86 MiB',
+  exeBytesFormatted: '9,292,800 B',
   idlePrivateMemory: '36.29 MiB',
   ntfs100kScanMs: '116.88 ms',
   warmSwitchMs: '0 ms',
@@ -48,9 +48,9 @@ export const SPEED_KPIS: readonly SpeedKpi[] = [
   },
   {
     id: 'portable-exe',
-    value: '8.76 MiB',
+    value: '8.86 MiB',
     label: 'Single portable EXE',
-    sublabel: '9,185,280 B · no Electron/.NET',
+    sublabel: '9,292,800 B · no Electron/.NET',
   },
 ] as const;
 
@@ -108,7 +108,7 @@ export interface ArchitectureDiffRow {
 export const ARCHITECTURE_DIFF_ROWS: readonly ArchitectureDiffRow[] = [
   {
     area: 'Runtime',
-    oxidir: '8.76 MiB pure Rust + native GPU UI; no Electron, WebView2, or .NET',
+    oxidir: '8.86 MiB pure Rust + native GPU UI; no Electron, WebView2, or .NET',
     winui: 'Windows App SDK / .NET runtime',
     electron: 'Bundled Chromium / WebView2 + Node.js',
   },
@@ -162,11 +162,11 @@ export const THREAD_MAP_NODES: readonly ThreadMapNode[] = [
     lane: 'root',
     laneBadge: 'Entry · Single Binary',
     title: 'OxiDIR.exe',
-    sublabel: '8.76 MiB Single EXE',
+    sublabel: '8.86 MiB Single EXE',
     description:
       'Single portable Windows x64 executable combining the native GPU-accelerated UI shell and direct Win32 filesystem engine with 0 child processes during normal browsing.',
     sourceModules: ['src/main.rs', 'src/config.rs'],
-    primitives: ['8.76 MiB (9,185,280 B)', 'No Electron, WebView2, or .NET', 'Atomic JSON config'],
+    primitives: ['8.86 MiB (9,292,800 B)', 'No Electron, WebView2, or .NET', 'Atomic JSON config'],
     guarantee:
       'Runs the update readiness handshake on launch, migrates config atomically, and starts with 0 background helper subprocesses.',
   },

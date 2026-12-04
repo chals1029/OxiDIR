@@ -14,7 +14,7 @@
 
 ## Overview
 
-OxiDIR replaces sluggish shell-stalling Windows file managers with a single **8.76 MiB (`9,185,280` bytes)** native executable built on **Zed GPUI (`0.2.2`)** and direct **Win32 APIs** (`FindFirstFileExW`, `IFileOperation`, `IShellItemImageFactory`, `ReadDirectoryChangesW`, and OLE `DoDragDrop`).
+OxiDIR replaces sluggish shell-stalling Windows file managers with a single **8.86 MiB (`9,292,800` bytes)** native executable built on **Zed GPUI (`0.2.2`)** and direct **Win32 APIs** (`FindFirstFileExW`, `IFileOperation`, `IShellItemImageFactory`, `ReadDirectoryChangesW`, and OLE `DoDragDrop`).
 
 It pairs a **116.88 ms** 100,000-file NTFS directory scanner and **0 ms** warm folder switching with Dual-Pane Split View (`F3`), multi-tab browsing, `Space` Quick Look, `Ctrl+K` Command Palette & recursive search, 32-step Undo/Redo, Batch Multi-Rename, 3-stage SHA-256 Duplicate Finder, pure-Rust `.zip` archives, in-app Recycle Bin restore, native Windows `"Show more options"` (`Shift+F10`) shell menus, 4 live themes & fonts, and an atomic NTFS self-updater — all without Electron, Chromium, WebView2, or .NET.
 
@@ -26,14 +26,14 @@ Sampled on Windows 11 x64 (`OxiDIR.exe`, release build, `Cargo.toml` `0.1.0-beta
 
 | Area | `OxiDIR.exe` (Local Windows 11 Sample) | WinUI 3 / Managed File Managers (Architectural) | Electron / WebView2 File Managers (Architectural) |
 | :--- | :--- | :--- | :--- |
-| **Executable Binary** | **8.76 MiB (`9,185,280` B, 1 portable EXE)** | App + Windows App SDK / .NET runtime | App + bundled Chromium / WebView2 + Node.js |
+| **Executable Binary** | **8.86 MiB (`9,292,800` B, 1 portable EXE)** | App + Windows App SDK / .NET runtime | App + bundled Chromium / WebView2 + Node.js |
 | **Idle Private Memory** | **36.29 MiB** (`PrivateMemorySize64`, 1 process) | Managed CLR + XAML visual tree (~80–150+ MB typical) | Multi-process Chromium (~180–350+ MB typical) |
 | **Child Processes** | **0** during normal browsing | App host + shell / runtime helpers | Browser + GPU + renderer helper processes |
 | **100k NTFS Folder Scan** | **116.88 ms** (`FindFirstFileExW` benchmark; runs off-thread in UI) | Synchronous or marshaled shell enumeration | IPC bridge + JS object serialization |
 | **Warm Folder Switch** | **0 ms** (`DirCache` 16-folder LRU) | Re-queried UI collection bindings | DOM re-render + state reconciliation |
 | **List Rendering** | Virtualized GPU `uniform_list` + idle texture trim | Retained XAML virtualization | HTML/CSS layout + DOM recycling |
 
-*Note: OxiDIR figures reflect local Windows 11 x64 samples (`v0.1.0-beta` binary size `9,185,280` B; `WorkingSet64` varies with Windows memory management and thumbnail cache); the other columns describe typical runtime architectures rather than third-party benchmark runs.*
+*Note: OxiDIR figures reflect local Windows 11 x64 samples (`v0.1.0-beta` binary size `9,292,800` B; `WorkingSet64` varies with Windows memory management and thumbnail cache); the other columns describe typical runtime architectures rather than third-party benchmark runs.*
 
 ---
 

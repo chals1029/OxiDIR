@@ -5,16 +5,16 @@ use std::time::Duration;
 use oxidir::fs::{IconCategory, SortColumn, SortOrder, supports_thumbnail};
 use gpui::{
     Animation, AnimationExt as _, ClickEvent, Context, IntoElement, MouseButton, ObjectFit, Rgba,
-    SharedString, Window, div, ease_out_quint, img, prelude::*, px, relative, rgba, svg,
-    uniform_list,
+    ScrollHandle, SharedString, Window, div, ease_out_quint, img, prelude::*, px, relative, rgba,
+    svg, uniform_list,
 };
 
 use crate::config::ViewMode;
 use crate::ui::icons::{category_icon_color, category_icon_path, favorite_star_color};
 use crate::ui::titlebar::format_thousands;
 use crate::ui::{
-    ChalzFilesApp, ContextMenuState, DragPreviewView, DraggedFiles, PaneId, ShellMenuTarget,
-    normalize_cmp_path,
+    ChalzFilesApp, ContextMenuState, CustomShellMenuEntry, DragPreviewView, DraggedFiles, PaneId,
+    ShellMenuTarget, normalize_cmp_path,
 };
 
 pub fn render_file_list(
@@ -382,6 +382,7 @@ pub fn render_file_list(
                             cx.listener(move |this, _, window, cx| {
                                 this.set_active_pane(pane, cx);
                                 this.context_menu = None;
+                                this.close_custom_shell_menu(cx);
                                 this.sort_menu_open = false;
                                 if this.rename_state.is_none() {
                                     window.focus(&this.focus_handle);
@@ -394,6 +395,7 @@ pub fn render_file_list(
                             cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
                                 this.set_active_pane(pane, cx);
                                 window.focus(&this.focus_handle);
+                                this.close_custom_shell_menu(cx);
                                 this.sort_menu_open = false;
                                 this.context_menu = Some(ContextMenuState {
                                     position: ev.position,
@@ -688,6 +690,7 @@ pub fn render_file_list(
                                                                         cx,
                                                                     );
                                                                 }
+                                                                app.close_custom_shell_menu(cx);
                                                                 app.sort_menu_open = false;
                                                                 app.context_menu =
                                                                     Some(ContextMenuState {
@@ -1029,6 +1032,7 @@ pub fn render_file_list(
                                                                     pane, vis_ix, false, false, cx,
                                                                 );
                                                             }
+                                                            app.close_custom_shell_menu(cx);
                                                             app.sort_menu_open = false;
                                                             app.context_menu =
                                                                 Some(ContextMenuState {
@@ -2643,7 +2647,7 @@ pub fn render_context_menu(
                     this.open_shell_context_menu_for_pane(
                         pane,
                         ShellMenuTarget::ExplicitItems(paths),
-                        None,
+                        Some(menu_pos),
                         window.modifiers().shift,
                         window,
                         cx,
@@ -2825,7 +2829,7 @@ pub fn render_context_menu(
                     this.open_shell_context_menu_for_pane(
                         pane,
                         ShellMenuTarget::FolderBackground(current_folder_show_more.clone()),
-                        None,
+                        Some(menu_pos),
                         window.modifiers().shift,
                         window,
                         cx,
@@ -3033,4 +3037,552 @@ fn menu_row(
     } else {
         el.opacity(0.45)
     }
+}
+
+pub fn render_custom_shell_menu(
+    app: &mut ChalzFilesApp,
+    window: &mut Window,
+    cx: &mut Context<ChalzFilesApp>,
+) -> impl IntoElement {
+    let Some(menu_ref) = app.custom_shell_menu.as_ref() else {
+        return div().id("shell-menu-empty").into_any_element();
+    };
+    let menu_pos = menu_ref.position;
+    let loading = menu_ref.loading;
+    let root_error = menu_ref.error.clone();
+    let root_entries = menu_ref.entries.clone();
+    let root_scroll_handle = menu_ref.scroll_handle.clone();
+    let open_submenus = menu_ref.open_submenus.clone();
+
+    let t = app.theme;
+    let z = app.zoom_scale();
+    let viewport = window.viewport_size();
+    let vp_w = f32::from(viewport.width);
+    let vp_h = f32::from(viewport.height);
+    let margin = 8.0f32;
+    let edge_pad = 10.0f32;
+    let root_w = (264.0 * z).round();
+    let sub_w = (256.0 * z).round();
+    let row_h = (28.0 * z).round();
+    let max_h = (vp_h - 24.0).max(160.0);
+
+    let root_natural_h = compute_shell_menu_panel_height(
+        &root_entries,
+        loading,
+        root_error.is_some(),
+        !loading,
+        z,
+    );
+    let root_h = root_natural_h.min(max_h);
+    let pos_x = f32::from(menu_pos.x);
+    let pos_y = f32::from(menu_pos.y);
+    let raw_root_y = if pos_y + root_h <= vp_h - edge_pad {
+        pos_y
+    } else if pos_y - root_h >= edge_pad {
+        pos_y - root_h
+    } else {
+        pos_y
+    };
+    let root_x = pos_x.min((vp_w - root_w - margin).max(margin)).max(margin);
+    let root_y = raw_root_y
+        .min((vp_h - root_h - margin).max(margin))
+        .max(margin);
+
+    let root_active_pos = open_submenus.first().and_then(|s| s.path.last().copied());
+    let root_panel = render_shell_menu_panel(
+        "custom-shell-menu-root".into(),
+        "custom-shell-menu-root-rows".into(),
+        0,
+        root_x,
+        root_y,
+        root_w,
+        root_h,
+        loading,
+        "Loading Windows options...",
+        root_error,
+        &root_entries,
+        &root_scroll_handle,
+        root_active_pos,
+        !loading,
+        z,
+        t,
+        cx,
+    )
+    .with_animation(
+        "shell-menu-pop",
+        Animation::new(Duration::from_millis(130)).with_easing(ease_out_quint()),
+        |el, delta| el.opacity(delta).mt(px((1.0 - delta) * -6.0)),
+    );
+
+    let mut overlay = div()
+        .id("shell-menu-overlay")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                this.close_custom_shell_menu(cx);
+                window.focus(&this.focus_handle);
+                cx.notify();
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                this.close_custom_shell_menu(cx);
+                window.focus(&this.focus_handle);
+                cx.notify();
+            }),
+        )
+        .child(root_panel);
+
+    let mut parent_x = root_x;
+    let mut parent_y = root_y;
+    let mut parent_w = root_w;
+    let mut parent_h = root_h;
+    let mut parent_entries = &root_entries;
+    let mut parent_scroll = &root_scroll_handle;
+
+    for (sub_idx, sub) in open_submenus.iter().enumerate() {
+        let depth = sub_idx + 1;
+        let sub_natural_h = compute_shell_menu_panel_height(
+            &sub.entries,
+            sub.loading,
+            sub.error.is_some(),
+            false,
+            z,
+        );
+        let sub_h = sub_natural_h.min(max_h);
+
+        let right_x = parent_x + parent_w - 4.0;
+        let left_x = parent_x - sub_w + 4.0;
+        let sub_x = if right_x + sub_w <= vp_w - margin {
+            right_x
+        } else if left_x >= margin {
+            left_x
+        } else {
+            (vp_w - sub_w - margin).max(margin)
+        };
+
+        let row_offset = compute_anchor_row_offset(parent_entries, sub.anchor_row_idx, z);
+        let scroll_y = f32::from(parent_scroll.offset().y);
+        let raw_anchor_y = (parent_y + 1.0 + 5.0 + row_offset + scroll_y - 6.0)
+            .clamp(parent_y, (parent_y + parent_h - row_h).max(parent_y));
+        let sub_y = raw_anchor_y
+            .min((vp_h - sub_h - margin).max(margin))
+            .max(margin);
+
+        let active_child_pos = open_submenus
+            .get(sub_idx + 1)
+            .and_then(|next| next.path.last().copied());
+
+        let sub_panel = render_shell_menu_panel(
+            SharedString::from(format!("custom-shell-submenu-{depth}")),
+            SharedString::from(format!("custom-shell-submenu-rows-{depth}")),
+            depth,
+            sub_x,
+            sub_y,
+            sub_w,
+            sub_h,
+            sub.loading,
+            "Loading...",
+            sub.error.clone(),
+            &sub.entries,
+            &sub.scroll_handle,
+            active_child_pos,
+            false,
+            z,
+            t,
+            cx,
+        );
+        overlay = overlay.child(sub_panel);
+
+        parent_x = sub_x;
+        parent_y = sub_y;
+        parent_w = sub_w;
+        parent_h = sub_h;
+        parent_entries = &sub.entries;
+        parent_scroll = &sub.scroll_handle;
+    }
+
+    overlay.into_any_element()
+}
+
+fn compute_shell_menu_panel_height(
+    entries: &[CustomShellMenuEntry],
+    loading: bool,
+    has_error: bool,
+    has_footer: bool,
+    z: f32,
+) -> f32 {
+    let border_h = 2.0f32;
+    let pad_h = 10.0f32;
+    let row_h = (28.0 * z).round();
+    let divider_h = 7.0f32;
+    let gap_h = 2.0f32;
+    let safety_h = 2.0f32;
+
+    let rows_h = if loading || has_error || entries.is_empty() {
+        row_h
+    } else {
+        let mut h = 0.0f32;
+        for (ix, entry) in entries.iter().enumerate() {
+            if ix > 0 {
+                h += gap_h;
+            }
+            h += if entry.item.is_separator {
+                divider_h
+            } else {
+                row_h
+            };
+        }
+        h
+    };
+    let footer_h = if has_footer { 1.0 + pad_h + row_h } else { 0.0 };
+    (border_h + pad_h + rows_h + footer_h + safety_h).round()
+}
+
+fn compute_anchor_row_offset(entries: &[CustomShellMenuEntry], anchor_idx: usize, z: f32) -> f32 {
+    let row_h = (28.0 * z).round();
+    let divider_h = 7.0f32;
+    let gap_h = 2.0f32;
+    let mut y = 0.0f32;
+    for (ix, entry) in entries.iter().take(anchor_idx).enumerate() {
+        if ix > 0 {
+            y += gap_h;
+        }
+        y += if entry.item.is_separator {
+            divider_h
+        } else {
+            row_h
+        };
+    }
+    if anchor_idx > 0 {
+        y += gap_h;
+    }
+    y
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_shell_menu_panel(
+    panel_id: SharedString,
+    scroll_id: SharedString,
+    depth: usize,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    loading: bool,
+    loading_label: &'static str,
+    error: Option<String>,
+    entries: &[CustomShellMenuEntry],
+    scroll_handle: &ScrollHandle,
+    active_submenu_pos: Option<u32>,
+    show_classic_footer: bool,
+    z: f32,
+    t: crate::ui::theme::ThemeColors,
+    cx: &mut Context<ChalzFilesApp>,
+) -> gpui::Stateful<gpui::Div> {
+    let row_h = (28.0 * z).round();
+
+    let mut rows_el = div()
+        .id(scroll_id)
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_y_scroll()
+        .track_scroll(scroll_handle)
+        .p(px(5.0))
+        .flex()
+        .flex_col()
+        .gap(px(2.0));
+
+    if loading {
+        rows_el = rows_el.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px((8.0 * z).round()))
+                .h(px(row_h))
+                .px(px((8.0 * z).round()))
+                .child(
+                    div()
+                        .w(px((16.0 * z).round()))
+                        .h(px((16.0 * z).round()))
+                        .flex_shrink_0(),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0 * z))
+                        .text_color(t.text_muted)
+                        .whitespace_nowrap()
+                        .child(loading_label),
+                ),
+        );
+    } else if let Some(err) = error {
+        rows_el = rows_el.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .h(px(row_h))
+                .px(px((8.0 * z).round()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_size(px(11.5 * z))
+                        .text_color(t.text_muted)
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .child(err),
+                ),
+        );
+    } else if entries.is_empty() {
+        rows_el = rows_el.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .h(px(row_h))
+                .px(px((8.0 * z).round()))
+                .child(
+                    div()
+                        .text_size(px(11.5 * z))
+                        .text_color(t.text_muted)
+                        .whitespace_nowrap()
+                        .child("No options available"),
+                ),
+        );
+    } else {
+        for (row_idx, entry) in entries.iter().enumerate() {
+            if entry.item.is_separator {
+                rows_el = rows_el.child(menu_divider(t));
+            } else {
+                let is_open_submenu = entry.item.has_submenu
+                    && active_submenu_pos == Some(entry.item.menu_pos);
+                rows_el = rows_el.child(render_shell_menu_entry_row(
+                    depth,
+                    row_idx,
+                    entry,
+                    is_open_submenu,
+                    z,
+                    t,
+                    cx,
+                ));
+            }
+        }
+    }
+
+    div()
+        .id(panel_id)
+        .absolute()
+        .left(px(x))
+        .top(px(y))
+        .w(px(w))
+        .h(px(h))
+        .rounded(px(12.0))
+        .overflow_hidden()
+        .bg(t.surface_elevated)
+        .border_1()
+        .border_color(t.glass_rim)
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .child(rows_el)
+        .when(show_classic_footer, |el| {
+            el.child(div().h(px(1.0)).w_full().bg(t.border_hairline))
+                .child(
+                    div().w_full().p(px(5.0)).child(
+                        div()
+                            .id("shell-menu-classic-fallback")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px((8.0 * z).round()))
+                            .h(px(row_h))
+                            .px(px((8.0 * z).round()))
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(t.surface_hover))
+                            .active(|s| s.opacity(0.86))
+                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                if *hovered {
+                                    this.collapse_custom_shell_submenus_from(0, cx);
+                                }
+                            }))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_native_shell_menu_fallback(cx);
+                            }))
+                            .child(
+                                div()
+                                    .w(px((16.0 * z).round()))
+                                    .h(px((16.0 * z).round()))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        svg()
+                                            .path("icons/external-link.svg")
+                                            .size(px(13.5 * z))
+                                            .text_color(t.text_muted),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_size(px(11.5 * z))
+                                    .text_color(t.text_muted)
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .child("Classic Windows menu..."),
+                            ),
+                    ),
+                )
+        })
+}
+
+fn render_shell_menu_entry_row(
+    depth: usize,
+    row_idx: usize,
+    entry: &CustomShellMenuEntry,
+    is_open_submenu: bool,
+    z: f32,
+    t: crate::ui::theme::ThemeColors,
+    cx: &mut Context<ChalzFilesApp>,
+) -> impl IntoElement {
+    let item = &entry.item;
+    let disabled = item.disabled;
+    let has_submenu = item.has_submenu;
+    let is_default = item.is_default;
+    let cmd_id = item.cmd_id;
+    let menu_pos = item.menu_pos;
+    let label = item.label.clone();
+    let shortcut = item.shortcut.clone();
+    let icon_size = px((16.0 * z).round());
+
+    let text_col = if disabled {
+        t.text_muted
+    } else {
+        t.text_primary
+    };
+
+    let icon_slot = if let Some(img_arc) = entry.icon_image.clone() {
+        div()
+            .w(icon_size)
+            .h(icon_size)
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                img(img_arc)
+                    .size(icon_size)
+                    .object_fit(ObjectFit::Contain),
+            )
+    } else {
+        div().w(icon_size).h(icon_size).flex_shrink_0()
+    };
+
+    let mut row = div()
+        .id(SharedString::from(format!("shell-menu-row-{depth}-{row_idx}")))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px((8.0 * z).round()))
+        .h(px((28.0 * z).round()))
+        .px(px((8.0 * z).round()))
+        .rounded(px(6.0))
+        .when(is_open_submenu, |el| el.bg(t.surface_hover))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px((8.0 * z).round()))
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .child(icon_slot)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_size(px(12.0 * z))
+                        .when(is_default, |el| el.font_weight(gpui::FontWeight::SEMIBOLD))
+                        .text_color(text_col)
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .child(label),
+                ),
+        )
+        .when(has_submenu, |el| {
+            el.child(
+                svg()
+                    .path("icons/chevron-right.svg")
+                    .size(px(12.0 * z))
+                    .flex_shrink_0()
+                    .text_color(t.text_muted),
+            )
+        })
+        .when(!has_submenu, |el| {
+            el.when_some(shortcut, |el, sc| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(10.5 * z))
+                        .text_color(t.text_muted)
+                        .child(sc),
+                )
+            })
+        })
+        .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+            if !*hovered {
+                return;
+            }
+            if has_submenu && !disabled {
+                this.open_custom_shell_submenu(depth, row_idx, menu_pos, cx);
+            } else {
+                this.collapse_custom_shell_submenus_from(depth, cx);
+            }
+        }));
+
+    if disabled {
+        row = row.opacity(0.45);
+    } else if has_submenu {
+        row = row
+            .cursor_pointer()
+            .hover(move |s| s.bg(t.surface_hover))
+            .active(|s| s.opacity(0.86))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open_custom_shell_submenu(depth, row_idx, menu_pos, cx);
+            }));
+    } else if cmd_id > 0 {
+        row = row
+            .cursor_pointer()
+            .hover(move |s| s.bg(t.surface_hover))
+            .active(|s| s.opacity(0.86))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.invoke_custom_shell_menu_item(cmd_id, cx);
+            }));
+    }
+
+    row
 }
