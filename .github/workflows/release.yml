@@ -34,7 +34,17 @@ jobs:
           }
 
       - name: Run unit tests
-        run: cargo test --workspace --locked -- --test-threads=1
+        shell: pwsh
+        run: |
+          $out = cargo test --workspace --locked -- --test-threads=1 2>&1
+          $code = $LASTEXITCODE
+          $out | ForEach-Object { Write-Output $_ }
+          if ($code -ne 0) {
+            $out | Where-Object { $_ -match 'FAILED|panicked at|^error(\[|:)' } | Select-Object -First 10 | ForEach-Object {
+              Write-Output "::error::$($_)"
+            }
+            exit $code
+          }
 
       - name: Build release binary
         shell: pwsh

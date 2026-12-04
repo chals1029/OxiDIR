@@ -23,6 +23,9 @@ impl TempDir {
             .as_nanos();
         let dir = std::env::temp_dir().join(format!("oxidir_{tag}_{}_{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::fs::canonicalize(&dir)
+            .map(|p| super::ole_drag::strip_verbatim(&p))
+            .unwrap_or(dir);
         TempDir(dir)
     }
 
