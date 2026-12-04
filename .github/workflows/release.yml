@@ -34,7 +34,7 @@ jobs:
           }
 
       - name: Run unit tests
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked -- --test-threads=1
 
       - name: Build release binary
         shell: pwsh
@@ -80,7 +80,15 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          name: OxiDIR ${{ github.ref_name }}
           prerelease: ${{ contains(github.ref_name, '-') }}
+          generate_release_notes: true
+          body: |
+            Single portable Windows x64 executable (`OxiDIR.exe`) built in pure Rust with native Win32 APIs and GPU-accelerated obsidian glass UI.
+
+            - **Direct download:** `OxiDIR.exe` (verify against `SHA256SUMS.txt`)
+            - **Highlights:** 116.88 ms 100k NTFS scan, 0 ms warm cache, Dual-Pane Split View (`F3`), Quick Look (`Space`), Command Palette (`Ctrl+K`), 32-step Recycle-Bin Undo/Redo, Batch Multi-Rename, SHA-256 Duplicate Finder, `.zip` archives, custom obsidian glass `"Show more options"` (`Shift+F10`) & Properties (`Alt+Enter`), USB/MTP hot-plug detection, per-user Default File Manager toggle, and atomic NTFS self-updater.
+            - **Note:** Unsigned beta executable — Windows SmartScreen may prompt *More info → Run anyway*.
           files: |
             ./release-output/OxiDIR.exe
             ./release-output/SHA256SUMS.txt

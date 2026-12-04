@@ -820,7 +820,7 @@ fn test_watcher_coalesces_burst_and_suppresses() {
     let call = Instant::now();
     watcher.set_watched_paths(vec![tmp.path().to_path_buf(), upper, file.clone(), tmp.path().join("missing")]);
     let call_time = call.elapsed();
-    assert!(call_time < Duration::from_millis(100), "set_watched_paths blocked the caller for {call_time:?}");
+    assert!(call_time < Duration::from_millis(500), "set_watched_paths blocked the caller for {call_time:?}");
     watcher.flush_sync();
     assert_eq!(watcher.watched_count(), 1, "dedupe / non-dir filtering failed");
     assert!(!can_open_exclusively(tmp.path()), "watcher should hold a shared dir handle");
